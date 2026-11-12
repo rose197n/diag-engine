@@ -1,6 +1,6 @@
 import { createDiagnoseServer } from "./api/diagnose.js";
 
-const rawPort = process.env.PORT ?? "3000";
+const rawPort = process.env.PORT || "3000";
 const port = Number(rawPort);
 const host = process.env.HOST ?? "0.0.0.0";
 
