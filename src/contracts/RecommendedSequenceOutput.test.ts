@@ -15,7 +15,7 @@ const emptyOutput = {
   changes: [],
   resulting_path: [],
   collect: [],
-  verification: { rechecked: [], violations_remaining: [], blocked_by_collect: [] },
+  verification: { rechecked: [], violations_remaining: [], blocked_by_collect: [], findings: [] },
   briefs: [],
   review_reasons: [],
   disabled_dropped: [],

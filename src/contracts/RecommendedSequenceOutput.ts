@@ -23,6 +23,9 @@ export interface RecommendedSequenceBreak {
   rule_id: RuleId;
   name: string;
   priority: number;
+  status: CandidateBreak["status"];
+  operation_ids: string[];
+  verification: Array<{ outcome: "resolved" | "still_present" | "newly_introduced" }>;
 }
 
 export interface RecommendedSequenceRoot {
@@ -47,11 +50,16 @@ export interface RecommendedSequenceChange {
   id: string;
   op: SequenceOperation;
   rule_ids: RuleId[];
+  status: "ready" | "needs_input";
   section_id: string | null;
+  affected_section_ids: string[];
+  affected_element_ids: string[];
+  affected_material_line_ids: string[];
   from: number | null;
   to: number | null;
   anchor: string | null;
   reason: string;
+  verification: Array<{ rule_id: RuleId; outcome: "resolved" | "still_present" | "newly_introduced" }>;
 }
 
 export interface ResultingPathStep {
@@ -72,6 +80,7 @@ export interface SequenceVerification {
   rechecked: RuleId[];
   violations_remaining: RuleId[];
   blocked_by_collect: RuleId[];
+  findings: Array<{ rule_id: RuleId; outcome: "resolved" | "still_present" | "newly_introduced" }>;
 }
 
 export interface SequenceBrief {
