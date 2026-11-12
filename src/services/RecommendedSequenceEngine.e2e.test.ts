@@ -12,7 +12,11 @@ import { tagPageDocument } from "./SectionTagger.js";
 import { runRecommendedSequenceStateMachine } from "./RecommendedSequenceStateMachine.js";
 import { generateSequenceOperations, type OperationTableResult } from "./OperationTable.js";
 import { hardenSequenceOperations } from "./Phase6EdgeCases.js";
-import { finalizeRecommendedSequenceArtifacts, runRecommendedSequenceEngine } from "./RecommendedSequenceEngine.js";
+import {
+  DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION,
+  finalizeRecommendedSequenceArtifacts,
+  runRecommendedSequenceEngine,
+} from "./RecommendedSequenceEngine.js";
 import type { SectionIntelligenceResult } from "./SectionIntelligence.js";
 import type { TaggedSection } from "./SectionTagger.js";
 
@@ -109,7 +113,7 @@ function move(sectionId: string, anchorId: string, elementId?: string): MoveOper
 }
 
 test("T1 clean page returns no breaks and no_change", () => {
-  const output = runRecommendedSequenceEngine(cleanPage);
+  const output = runRecommendedSequenceEngine(cleanPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
 
   assert.deepEqual(output.breaks, []);
   assert.equal(output.status, "no_change");
@@ -119,7 +123,7 @@ test("T1 clean page returns no breaks and no_change", () => {
 });
 
 test("T2 single confirmed 3A break is generated, applied, and verified", () => {
-  const output = runRecommendedSequenceEngine(costAfterSolutionPage);
+  const output = runRecommendedSequenceEngine(costAfterSolutionPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
   const costBreak = output.breaks.find((item) => item.rule_id === "3A");
   const change = output.changes.find((item) => item.rule_ids.includes("3A"));
 
@@ -141,7 +145,7 @@ test("T3 3A root and 4A dependent share one combined physical fix", () => {
     "Book a strategy call now.",
     "After booking, you will receive a confirmation and the free first call lasts 30 minutes.",
   ]);
-  const output = runRecommendedSequenceEngine(inputPage);
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
   const root = output.breaks.find((item) => item.rule_id === "3A");
   const dependent = output.breaks.find((item) => item.rule_id === "4A");
   const combined = output.changes.filter((change) => change.op === "INSERT" && change.rule_ids.includes("3A") && change.rule_ids.includes("4A"));
@@ -166,7 +170,7 @@ test("T4 multiple independent breaks remain represented in accepted changes", ()
     "Book a strategy call now.",
     "After booking, you will receive a confirmation and the free first call lasts 30 minutes.",
   ]);
-  const output = runRecommendedSequenceEngine(inputPage);
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
   const ids = new Set(output.changes.flatMap((change) => change.rule_ids));
 
   assert.ok(ids.has("1C"));
@@ -185,7 +189,7 @@ test("T5 possible J-break stays possible, has no operation, and requires review"
     "Book a strategy call now.",
     "After booking, you will receive a confirmation.",
   ]);
-  const output = runRecommendedSequenceEngine(inputPage);
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
   const possible = output.breaks.find((item) => item.rule_id === "6D");
 
   assert.equal(possible?.status, "possible", JSON.stringify({ breaks: output.breaks.map((item) => item.rule_id), tags: tagPageDocument(inputPage).map((tag) => tag.stage) }));
@@ -206,7 +210,7 @@ test("T6 disabled 5C is reported as dropped and emits no operation", () => {
     "Book a strategy call now.",
     "After booking, you will receive a confirmation.",
   ]);
-  const output = runRecommendedSequenceEngine(inputPage);
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
 
   assert.ok(output.disabled_dropped.includes("5C"));
   assert.equal(output.changes.some((change) => change.rule_ids.includes("5C")), false);
@@ -296,7 +300,7 @@ test("T10 verification failure survives final output without a second repair pas
     "Book a strategy call now.",
     "After booking, you will receive a confirmation.",
   ]);
-  const output = runRecommendedSequenceEngine(inputPage);
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
   const verificationFailure = output.verification.findings.find((finding) => finding.rule_id === "1A" && finding.outcome === "still_present");
 
   assert.ok(verificationFailure);
@@ -331,8 +335,8 @@ test("T11 duplicate operations become one applied change with merged rule trace"
 });
 
 test("T12 identical pipeline runs produce structurally identical output", () => {
-  const first = runRecommendedSequenceEngine(costAfterSolutionPage);
-  const second = runRecommendedSequenceEngine(costAfterSolutionPage);
+  const first = runRecommendedSequenceEngine(costAfterSolutionPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  const second = runRecommendedSequenceEngine(costAfterSolutionPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
 
   assert.deepEqual(first, second);
 });

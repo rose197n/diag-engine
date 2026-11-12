@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { RULE_REGISTRY, type RuleId } from "../config/rule-list.js";
 import { RECOMMENDED_SEQUENCE_CONFIG, type StageCode } from "../config/recommended-sequence.js";
+import { RECOMMENDED_SEQUENCE_ENGINE_VERSION } from "../config/engine-version.js";
 import { RECOMMENDED_SEQUENCE_REASON_TEMPLATES } from "../config/recommended-sequence-reasons.js";
 import type {
   CurrentSequenceEntry,
@@ -59,6 +60,7 @@ export interface RecommendedSequenceOutputInput {
   final_state: TransformationState;
   verification: VerificationResult;
   operation_lifecycle?: Array<{ operation_id: string; accepted: boolean; applied: boolean }>;
+  section_contract_validated?: true;
 }
 
 function unique<T>(values: T[]): T[] {
@@ -88,6 +90,7 @@ function canonicalize(value: unknown): unknown {
 
 function inputHash(input: RecommendedSequenceOutputInput): string {
   const canonicalInput = canonicalize({
+    engine_version: RECOMMENDED_SEQUENCE_ENGINE_VERSION,
     config: RECOMMENDED_SEQUENCE_CONFIG,
     rules: RULE_REGISTRY,
     page: input.page,
@@ -522,7 +525,7 @@ function buildBriefs(input: RecommendedSequenceOutputInput): SequenceBrief[] {
 }
 
 export function buildRecommendedSequenceOutput(input: RecommendedSequenceOutputInput): RecommendedSequenceOutput {
-  const validationErrors = validateSectionIntelligenceResult(input.section_intelligence);
+  const validationErrors = input.section_contract_validated ? [] : validateSectionIntelligenceResult(input.section_intelligence);
   const validationReviewReasons = unique([
     ...input.operation_result.issues,
     ...input.operation_result.review_reasons,
@@ -531,7 +534,7 @@ export function buildRecommendedSequenceOutput(input: RecommendedSequenceOutputI
   ]);
   if (validationErrors.length > 0) {
     return {
-      engine_version: "v1",
+      engine_version: RECOMMENDED_SEQUENCE_ENGINE_VERSION,
       config_version: RECOMMENDED_SEQUENCE_CONFIG.config_version,
       input_hash: inputHash(input),
       status: "needs_review",
@@ -550,7 +553,9 @@ export function buildRecommendedSequenceOutput(input: RecommendedSequenceOutputI
   }
 
   const confirmedBreaks = input.breaks.filter((candidate) => candidate.status === "confirmed");
-  const hardened = confirmedBreaks.length > 0
+  const hardened = input.operation_lifecycle
+    ? { operations: input.operation_result.operations, blocked_operation_ids: input.operation_result.blocked_operation_ids, review_reasons: [] }
+    : confirmedBreaks.length > 0
     ? hardenSequenceOperations(input.section_intelligence, input.operation_result.operations)
     : { operations: [], blocked_operation_ids: [], review_reasons: [] };
   const operations = hardened.operations;
@@ -589,7 +594,7 @@ export function buildRecommendedSequenceOutput(input: RecommendedSequenceOutputI
   ]);
 
   return {
-    engine_version: "v1",
+    engine_version: RECOMMENDED_SEQUENCE_ENGINE_VERSION,
     config_version: RECOMMENDED_SEQUENCE_CONFIG.config_version,
     input_hash: inputHash(input),
     status,

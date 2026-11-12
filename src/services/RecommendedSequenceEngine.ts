@@ -17,6 +17,8 @@ import { applySequenceOperation } from "./TransformationPrimitives.js";
 import { verifyRecommendedSequence } from "./Verification.js";
 import { RULE_REGISTRY } from "../config/rule-list.js";
 import type { RuleId } from "../config/rule-list.js";
+import { RECOMMENDED_SEQUENCE_CONFIG } from "../config/recommended-sequence.js";
+import { RECOMMENDED_SEQUENCE_ENGINE_VERSION } from "../config/engine-version.js";
 
 function unique(values: string[]): string[] {
   return [...new Set(values)];
@@ -31,6 +33,8 @@ function validatePageDocument(page: PageDocument): string[] {
   if (page.coverage !== "full" && page.coverage !== "partial" && page.coverage !== "not_read") errors.push("PageDocument.coverage is invalid.");
   if (typeof page.wordCount !== "number" || !Number.isInteger(page.wordCount) || page.wordCount < 0) errors.push("PageDocument.wordCount must be a non-negative integer.");
   if (!Array.isArray(page.errors)) errors.push("PageDocument.errors must be an array.");
+  else if (!page.errors.every((error) => typeof error === "string")) errors.push("PageDocument.errors must contain only strings.");
+  if (page.sourceUrl !== undefined && typeof page.sourceUrl !== "string") errors.push("PageDocument.sourceUrl must be a string when present.");
   if (Array.isArray(page.sections)) {
     if (page.sections.length === 0) errors.push("PageDocument.sections must include the hero section at position 1.");
     page.sections.forEach((section, index) => {
@@ -102,7 +106,7 @@ function applyAcceptedOperations(
     if (newIssues.length > 0) {
       const reason = `Operation ${operation.operation_id} could not be applied: ${newIssues.join(" ")}`;
       reviewReasons.push(reason);
-      lifecycle.push({ operation_id: operation.operation_id, accepted: true, applied: false });
+      lifecycle.push({ operation_id: operation.operation_id, accepted: false, applied: false });
       transformed = { ...transformed, issues: [...transformed.issues, reason] };
       continue;
     }
@@ -120,10 +124,63 @@ export interface RecommendedSequenceArtifacts {
   state_machine: StateMachineResult;
   breaks: CandidateBreak[];
   operation_result: OperationTableResult;
+  section_contract_validated?: true;
 }
 
-export interface RecommendedSequenceEngineOptions {
-  confirmed_j_rule_ids?: RuleId[];
+export interface RecommendedSequenceEngineConfiguration {
+  engine_version: typeof RECOMMENDED_SEQUENCE_ENGINE_VERSION;
+  config_version: typeof RECOMMENDED_SEQUENCE_CONFIG.config_version;
+  confirmed_j_rule_ids?: readonly RuleId[];
+}
+
+export const DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION: RecommendedSequenceEngineConfiguration = Object.freeze({
+  engine_version: RECOMMENDED_SEQUENCE_ENGINE_VERSION,
+  config_version: RECOMMENDED_SEQUENCE_CONFIG.config_version,
+  confirmed_j_rule_ids: Object.freeze([]),
+});
+
+export class RecommendedSequenceEngineExecutionError extends Error {
+  readonly phase: string;
+
+  constructor(phase: string, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`Recommended Sequence Engine failed during ${phase}: ${detail}`, { cause });
+    this.name = "RecommendedSequenceEngineExecutionError";
+    this.phase = phase;
+  }
+}
+
+function runPhase<T>(phase: string, action: () => T): T {
+  try {
+    return action();
+  } catch (cause) {
+    throw new RecommendedSequenceEngineExecutionError(phase, cause);
+  }
+}
+
+function validateEngineConfiguration(configuration: unknown): string[] {
+  if (typeof configuration !== "object" || configuration === null) return ["Engine configuration must be an object."];
+  const config = configuration as Record<string, unknown>;
+  const errors: string[] = [];
+  if (config.engine_version !== RECOMMENDED_SEQUENCE_ENGINE_VERSION) errors.push("Engine configuration version does not match the implementation.");
+  if (config.config_version !== RECOMMENDED_SEQUENCE_CONFIG.config_version) errors.push("Recommended Sequence config version does not match the implementation.");
+  if (config.confirmed_j_rule_ids !== undefined) {
+    if (!Array.isArray(config.confirmed_j_rule_ids)) {
+      errors.push("confirmed_j_rule_ids must be an array when provided.");
+    } else {
+      const seen = new Set<string>();
+      config.confirmed_j_rule_ids.forEach((value, index) => {
+        if (typeof value !== "string" || !Object.hasOwn(RULE_REGISTRY, value)) {
+          errors.push(`confirmed_j_rule_ids[${index}] is not a registered rule ID.`);
+          return;
+        }
+        if (!RULE_REGISTRY[value as RuleId].J) errors.push(`confirmed_j_rule_ids[${index}] is not a J-rule.`);
+        if (seen.has(value)) errors.push(`confirmed_j_rule_ids[${index}] is duplicated.`);
+        seen.add(value);
+      });
+    }
+  }
+  return errors;
 }
 
 export function finalizeRecommendedSequenceArtifacts(artifacts: RecommendedSequenceArtifacts): RecommendedSequenceOutput {
@@ -140,11 +197,11 @@ export function finalizeRecommendedSequenceArtifacts(artifacts: RecommendedSeque
     status: statusReasons.length > 0 ? "needs_review" : generated.status,
     review_reasons: unique(statusReasons),
   };
-  const applied = applyAcceptedOperations(section_intelligence, operationResult);
+  const applied = runPhase("phase6_operation_application", () => applyAcceptedOperations(section_intelligence, operationResult));
   const reviewReasons = unique([...operationResult.review_reasons, ...applied.reviewReasons]);
   const finalStatus = reviewReasons.length > 0 ? "needs_review"
     : operationResult.operations.length === 0 ? "no_change" : "ok";
-  const verification = verifyRecommendedSequence({
+  const verification = runPhase("phase4_verification", () => verifyRecommendedSequence({
     original_page: page,
     original_tagged_sections: tagged_sections,
     section_intelligence,
@@ -153,9 +210,9 @@ export function finalizeRecommendedSequenceArtifacts(artifacts: RecommendedSeque
     operations: applied.applied,
     prior_status: finalStatus,
     review_reasons: reviewReasons,
-  });
+  }));
 
-  return buildRecommendedSequenceOutput({
+  return runPhase("phase5_output", () => buildRecommendedSequenceOutput({
     page,
     tagged_sections,
     section_intelligence,
@@ -165,52 +222,49 @@ export function finalizeRecommendedSequenceArtifacts(artifacts: RecommendedSeque
     final_state: applied.state,
     verification,
     operation_lifecycle: applied.lifecycle,
-  });
+    ...(artifacts.section_contract_validated ? { section_contract_validated: true as const } : {}),
+  }));
 }
 
 export function runRecommendedSequenceEngine(
   page: PageDocument,
-  options: RecommendedSequenceEngineOptions = {},
+  configuration: RecommendedSequenceEngineConfiguration,
 ): RecommendedSequenceOutput {
-  const pageErrors = validatePageDocument(page);
+  const configErrors = runPhase("configuration_validation", () => validateEngineConfiguration(configuration));
+  if (configErrors.length > 0) return validationFailureOutput(page, configErrors);
+  const pageErrors = runPhase("page_validation", () => validatePageDocument(page));
   if (pageErrors.length > 0) return validationFailureOutput(page, pageErrors);
 
-  let taggedSections: TaggedSection[];
-  let intelligence: SectionIntelligenceResult;
-  try {
-    taggedSections = tagPageDocument(page);
-    intelligence = buildSectionIntelligence(page, taggedSections);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Section Intelligence validation failed.";
-    return validationFailureOutput(page, [message]);
-  }
+  const taggedSections = runPhase("section_tagging", () => tagPageDocument(page));
+  const intelligence = runPhase("section_intelligence", () => buildSectionIntelligence(page, taggedSections));
 
-  const detected = findDecisionBreakCandidates(page, taggedSections);
-  const rooted = resolveRootCauses(detected);
-  const ranked = scoreAndRankPriorityBreaks(rooted);
-  const confirmedJRules = new Set((options.confirmed_j_rule_ids ?? []).filter((ruleId) => RULE_REGISTRY[ruleId].J));
-  const breaks = ranked.map((record) => adaptDecisionBreak(record,
+  const detected = runPhase("break_detection", () => findDecisionBreakCandidates(page, taggedSections));
+  const rooted = runPhase("dependency_resolution", () => resolveRootCauses(detected));
+  const ranked = runPhase("priority_scoring", () => scoreAndRankPriorityBreaks(rooted));
+  const confirmedJRules = new Set(configuration.confirmed_j_rule_ids ?? []);
+  const breaks = runPhase("candidate_adaptation", () => ranked.map((record) => adaptDecisionBreak(record,
     confirmedJRules.has(record.rule_id as RuleId) ? "confirmed" : undefined,
-  ));
-  const phaseOne = runRecommendedSequenceEnginePhaseOne({
+  )));
+  const phaseOne = runPhase("phase_one_contract_validation", () => runRecommendedSequenceEnginePhaseOne({
     sections: intelligence.sections,
     material_lines: intelligence.material_lines,
     page_facts: intelligence.page_facts,
     breaks,
-  });
+  }));
   if (!phaseOne.validation.valid || !phaseOne.state_machine) {
     return validationFailureOutput(page, phaseOne.validation.errors);
   }
 
-  const generated = generateSequenceOperations(intelligence, breaks, phaseOne.state_machine);
-  return finalizeRecommendedSequenceArtifacts({
+  const generated = runPhase("operation_generation_and_resolution", () => generateSequenceOperations(intelligence, breaks, phaseOne.state_machine!));
+  return runPhase("application_verification_and_output", () => finalizeRecommendedSequenceArtifacts({
     page,
     tagged_sections: taggedSections,
     section_intelligence: intelligence,
-    state_machine: phaseOne.state_machine,
+    state_machine: phaseOne.state_machine!,
     breaks,
     operation_result: generated,
-  });
+    section_contract_validated: true,
+  }));
 }
 
 export type PhaseOneEngineStatus = "validation_failed" | "no_violations" | "violations_found";
