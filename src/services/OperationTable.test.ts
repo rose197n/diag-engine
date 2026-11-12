@@ -1,0 +1,540 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type { CandidateBreak, CandidateBreakStatus } from "../domain/diagnosis/CandidateBreak.js";
+import type { RuleId } from "../config/rule-list.js";
+import type { StageCode } from "../config/recommended-sequence.js";
+import type { MoveOperation } from "../domain/diagnosis/SequenceOperation.js";
+import type { ContainedElement, IntelligenceSection, MaterialLine, SectionIntelligenceResult, SectionElementType } from "./SectionIntelligence.js";
+import { applySequenceOperations } from "./TransformationPrimitives.js";
+import { generateRuleOneCAfterOneA, generateSequenceOperations } from "./OperationTable.js";
+
+function element(id: string, type: ContainedElement["type"], quote = id): ContainedElement {
+  return { id, type, quote };
+}
+
+function section(
+  id: string,
+  position: number,
+  stageTags: StageCode[],
+  elementTypes: SectionElementType[],
+  elements: ContainedElement[] = [],
+): IntelligenceSection {
+  const explicitTypes = new Set(elements.map((item) => item.type));
+  return {
+    id,
+    position,
+    label: id,
+    stage_tags: stageTags,
+    element_type: elementTypes[0] ?? "outcome",
+    elements_inside: [...elementTypes.filter((type) => !explicitTypes.has(type)).map((type) => element(`${id}:${type}`, type)), ...elements],
+    material_line_ids: [],
+    read_status: "read",
+    mixed: new Set(elementTypes).size > 1,
+  };
+}
+
+function intel(sections: IntelligenceSection[], materialLines: MaterialLine[] = []): SectionIntelligenceResult {
+  const ordered = [...sections].sort((a, b) => a.position - b.position);
+  const find = (predicate: (item: IntelligenceSection) => boolean) => ordered.find(predicate)?.id ?? null;
+  return {
+    sections: ordered,
+    material_lines: materialLines,
+    page_facts: {
+      hero: ordered[0].id,
+      first_commit: find((item) => item.elements_inside.some((child) => child.type === "commit_button")),
+      first_price: find((item) => item.elements_inside.some((child) => child.type === "price")),
+      first_solution: find((item) => item.position > 1 && (item.elements_inside.some((child) => child.type === "product" || child.type === "mechanism"))),
+      last_recognition: [...ordered].reverse().find((item) => item.stage_tags.includes("R"))?.id ?? null,
+      first_mechanism: find((item) => item.stage_tags.includes("M")),
+      has_price: ordered.some((item) => item.elements_inside.some((child) => child.type === "price")),
+    },
+  };
+}
+
+function candidate(
+  ruleId: RuleId,
+  stage: CandidateBreak["stage"],
+  position: number,
+  status: CandidateBreakStatus = "confirmed",
+  root = "Root break",
+): CandidateBreak {
+  return {
+    rule_id: ruleId,
+    name: `Rule ${ruleId}`,
+    stage,
+    quote: `Quote ${ruleId}`,
+    position: `Section ${position} (${stage})`,
+    they_think_now: "Existing thought",
+    they_need_to_think: "Existing target thought",
+    missing: "Existing missing element",
+    priority: 8,
+    root_or_caused_by: root,
+    status,
+  };
+}
+
+function baseSections(): IntelligenceSection[] {
+  return [
+    section("hero", 1, [], ["hero", "outcome"], [element("hero:button", "commit_button", "Book a call")]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("pain", 3, ["P"], ["outcome"]),
+    section("cost", 4, ["C"], ["outcome"]),
+    section("consequence", 5, ["Q"], ["outcome"]),
+    section("mechanism", 6, ["M"], ["mechanism"]),
+    section("proof", 7, ["F"], ["proof"]),
+    section("result", 8, ["D"], ["price"], [element("result:price", "price", "Program $1,497")]),
+    section("ask", 9, ["A"], ["commit_button"], [element("ask:button", "commit_button", "Book call")]),
+  ];
+}
+
+function t2Input() {
+  const sections = [
+    section("hero", 1, [], ["hero", "outcome"], [element("hero:button", "commit_button", "Book a call")]),
+    section("story", 2, [], ["positioning"]),
+    section("product", 3, [], ["product"]),
+    section("mechanism", 4, ["M"], ["mechanism"]),
+    section("proof", 5, ["F"], ["proof"]),
+    section("result", 6, ["D"], ["price"], [element("result:price", "price")]),
+    section("ask", 7, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+  ];
+  const breaks = [
+    candidate("1A", "Recognition", 2),
+    candidate("3A", "Cost", 3),
+    candidate("4A", "Consequence", 3, "confirmed", "Caused by 3A (Rule 3A)"),
+    candidate("8A", "Ask", 1, "confirmed", "Caused by 1A (Rule 1A)"),
+  ];
+  return { page: intel(sections), breaks };
+}
+
+const costLine: MaterialLine = {
+  id: "faq:cost:0",
+  type: "cost",
+  quote: "Another month costs 12 hours.",
+  source_section_id: "faq",
+  position: 8,
+  line_index: 0,
+};
+const laterCostLine: MaterialLine = {
+  id: "faq:cost:1",
+  type: "cost",
+  quote: "A second month costs 8 hours.",
+  source_section_id: "faq",
+  position: 8,
+  line_index: 1,
+};
+
+function pricedPageWithLateCost(): SectionIntelligenceResult {
+  const sections = [
+    section("hero", 1, ["R"], ["hero", "outcome"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("product", 3, [], ["product"]),
+    section("mechanism", 4, ["M"], ["mechanism"]),
+    section("proof", 5, ["F"], ["proof"]),
+    section("price", 6, ["D"], ["price"], [element("price:amount", "price", "$497")]),
+    section("ask", 7, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+    section("faq", 8, [], ["faq"]),
+  ];
+  return intel(sections, [costLine, laterCostLine]);
+}
+
+test("T2 generates traceable operations for 1A, 3A, 4A, and 8A", () => {
+  const { page, breaks } = t2Input();
+  const result = generateSequenceOperations(page, breaks);
+  const ids = result.operations.flatMap((operation) => operation.rule_ids);
+
+  assert.ok(ids.includes("1A"));
+  assert.ok(ids.includes("3A"));
+  assert.ok(ids.includes("4A"));
+  assert.ok(ids.includes("8A"));
+  const recognitionInsert = result.operations.find((operation) => operation.op === "INSERT" && operation.rule_ids.includes("1A"));
+  assert.equal(recognitionInsert?.op, "INSERT");
+  if (recognitionInsert?.op === "INSERT") {
+    assert.deepEqual(recognitionInsert.block.stage_tags, ["R"]);
+    assert.equal(recognitionInsert.block.source.kind, "needs_input");
+    assert.equal(recognitionInsert.anchor.section_id, "hero");
+  }
+  assert.ok(result.operations.some((operation) => operation.op === "DEMOTE" && operation.rule_ids.includes("8A")));
+  const heroDemotion = result.operations.find((operation) => operation.op === "DEMOTE" && operation.rule_ids.includes("8A"));
+  if (heroDemotion?.op === "DEMOTE") assert.equal(heroDemotion.anchor.section_id, "block:3A:cost-consequence");
+  assert.ok(result.operations.every((operation) => operation.rule_ids.length > 0));
+});
+
+test("T3 chooses 3B from the price boundary and extracts the earliest late cost line", () => {
+  const page = pricedPageWithLateCost();
+  const result = generateSequenceOperations(page, [candidate("3A", "Cost", 8)]);
+  const extract = result.operations.find((operation) => operation.op === "EXTRACT");
+
+  assert.equal(extract?.op, "EXTRACT");
+  if (extract?.op === "EXTRACT") {
+    assert.equal(extract.rule_ids[0], "3B");
+    assert.equal(extract.material_line_id, costLine.id);
+    assert.equal(extract.from_section_id, "faq");
+    assert.equal(extract.anchor.section_id, "recognition");
+    assert.deepEqual(extract.block.source, { kind: "material_lines", ids: [costLine.id] });
+  }
+});
+
+test("3A selector overrides a reported 3B when there is no price and moves a dedicated cost section", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("cost", 3, ["C"], ["outcome"]),
+    section("product", 4, [], ["product"]),
+  ], [{ ...costLine, source_section_id: "cost", position: 3, id: "cost:cost:0" }]);
+  const result = generateSequenceOperations(page, [candidate("3B", "Cost", 3)]);
+  const move = result.operations.find((operation) => operation.op === "MOVE");
+
+  assert.equal(move?.op, "MOVE");
+  if (move?.op === "MOVE") {
+    assert.equal(move.rule_ids[0], "3A");
+    assert.equal(move.section_id, "cost");
+    assert.equal(move.anchor.section_id, "recognition");
+  }
+  assert.equal(result.operations.some((operation) => operation.op === "EXTRACT"), false);
+});
+
+test("4A inserts a Q block immediately after the C block and collects consequence material", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("cost", 2, ["C"], ["outcome"]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("4A", "Consequence", 2)]);
+  const insert = result.operations.find((operation) => operation.op === "INSERT");
+
+  assert.equal(insert?.op, "INSERT");
+  if (insert?.op === "INSERT") {
+    assert.deepEqual(insert.block.stage_tags, ["Q"]);
+    assert.equal(insert.anchor.section_id, "cost");
+    assert.equal(insert.status, "needs_input");
+  }
+  assert.ok(result.collect.some((item) => item.rule_ids.includes("4A") && item.item_key === "consequence_material"));
+});
+
+test("T4 emits a MOVE for proof before mechanism", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("proof", 2, ["F"], ["proof"]),
+    section("mechanism", 3, ["M"], ["mechanism"]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("6A", "Proof", 2)]);
+  const move = result.operations.find((operation) => operation.op === "MOVE");
+
+  assert.equal(move?.op, "MOVE");
+  if (move?.op === "MOVE") {
+    assert.equal(move.section_id, "proof");
+    assert.equal(move.anchor.name, "MECH");
+    assert.equal(move.anchor.section_id, "mechanism");
+  }
+});
+
+test("T5 inserts a decision-rule block before the first path and collects the founder rule", () => {
+  const path = section("tiers", 6, ["D"], ["price"], [element("tiers:path", "path", "Starter or Pro")]);
+  const page = intel([...baseSections().slice(0, 6), path, ...baseSections().slice(8)]);
+  const result = generateSequenceOperations(page, [candidate("8B", "Ask", 6)]);
+  const insert = result.operations.find((operation) => operation.op === "INSERT");
+
+  assert.equal(insert?.op, "INSERT");
+  if (insert?.op === "INSERT") {
+    assert.equal(insert.anchor.section_id, "tiers");
+    assert.equal(insert.anchor.element_id, "tiers:path");
+    assert.equal(insert.block.source.kind, "needs_input");
+    assert.equal(insert.status, "needs_input");
+  }
+  assert.ok(result.collect.some((item) => item.item_key === "decision_rule_for_each_path"));
+});
+
+test("T6 generates separate 1C and 6A moves to their exact anchors", () => {
+  const sections = [
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("story", 3, [], ["positioning"]),
+    section("cost", 4, ["C"], ["outcome"]),
+    section("proof", 5, ["F"], ["proof"]),
+    section("mechanism", 6, ["M"], ["mechanism"]),
+  ];
+  const result = generateSequenceOperations(intel(sections), [
+    candidate("1C", "Recognition", 3),
+    candidate("6A", "Proof", 5),
+  ]);
+  const storyMove = result.operations.find((operation) => operation.op === "MOVE" && operation.rule_ids.includes("1C"));
+  const proofMove = result.operations.find((operation) => operation.op === "MOVE" && operation.rule_ids.includes("6A"));
+
+  assert.equal(storyMove?.op, "MOVE");
+  assert.equal(proofMove?.op, "MOVE");
+  if (storyMove?.op === "MOVE") assert.equal(storyMove.anchor.section_id, "cost");
+  if (proofMove?.op === "MOVE") assert.equal(proofMove.anchor.section_id, "mechanism");
+});
+
+test("T7 emits both section moves but defers competing-anchor resolution", () => {
+  const shared = section("story-proof", 3, ["F"], ["positioning", "proof"]);
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    shared,
+    section("cost", 4, ["C"], ["outcome"]),
+    section("mechanism", 5, ["M"], ["mechanism"]),
+  ]);
+  const result = generateSequenceOperations(page, [
+    candidate("1C", "Recognition", 3),
+    candidate("6A", "Proof", 3),
+  ]);
+  const moves = result.operations.filter((operation): operation is MoveOperation => operation.op === "MOVE" && operation.section_id === "story-proof");
+
+  assert.equal(moves.length, 2);
+  assert.deepEqual(new Set(moves.map((operation) => operation.anchor.section_id)), new Set(["cost", "mechanism"]));
+  const applied = applySequenceOperations(page, result.operations);
+  assert.deepEqual(applied.nodes.map((node) => node.id), page.sections.map((item) => item.id));
+  assert.ok(applied.issues.some((issue) => issue.includes("conflict resolution is deferred")));
+});
+
+test("T8 inserts a needs-input mechanism and COLLECTs the missing steps", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("cost", 3, ["C"], ["outcome"]),
+    section("consequence", 4, ["Q"], ["outcome"]),
+    section("proof", 5, ["F"], ["proof"]),
+    section("ask", 6, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("5A", "Mechanism", 5), candidate("6A", "Proof", 5, "confirmed", "Caused by 5A (Rule 5A)")]);
+  const insert = result.operations.find((operation) => operation.op === "INSERT" && operation.rule_ids.includes("5A"));
+
+  assert.equal(insert?.op, "INSERT");
+  if (insert?.op === "INSERT") {
+    assert.deepEqual(insert.block.stage_tags, ["M"]);
+    assert.equal(insert.block.source.kind, "needs_input");
+    assert.equal(insert.status, "needs_input");
+    assert.equal(insert.anchor.section_id, "consequence");
+  }
+  assert.ok(result.collect.some((item) => item.rule_ids.includes("5A") && item.item_key === "mechanism_steps"));
+});
+
+test("5A moves an existing mechanism after the Q block", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("cost", 3, ["C"], ["outcome"]),
+    section("consequence", 4, ["Q"], ["outcome"]),
+    section("proof", 5, ["F"], ["proof"]),
+    section("mechanism", 6, ["M"], ["mechanism"]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("5A", "Mechanism", 5)]);
+  const move = result.operations.find((operation) => operation.op === "MOVE");
+
+  assert.equal(move?.op, "MOVE");
+  if (move?.op === "MOVE") {
+    assert.equal(move.section_id, "mechanism");
+    assert.equal(move.anchor.section_id, "consequence");
+  }
+});
+
+test("5B attaches the complete pain material ID list after mechanism", () => {
+  const pains: MaterialLine[] = [
+    { id: "recognition:pain:0", type: "pain", quote: "You keep losing leads.", source_section_id: "recognition", position: 2, line_index: 0 },
+    { id: "pain:pain:0", type: "pain", quote: "You refresh the dashboard at night.", source_section_id: "pain", position: 3, line_index: 0 },
+  ];
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("pain", 3, ["P"], ["outcome"]),
+    section("mechanism", 4, ["M"], ["mechanism"]),
+  ], pains);
+  const result = generateSequenceOperations(page, [candidate("5B", "Mechanism", 4)]);
+  const attach = result.operations.find((operation) => operation.op === "ATTACH");
+
+  assert.equal(attach?.op, "ATTACH");
+  if (attach?.op === "ATTACH") {
+    assert.equal(attach.anchor.section_id, "mechanism");
+    assert.equal(attach.side, "after");
+    assert.deepEqual(attach.source_material_line_ids, pains.map((line) => line.id));
+  }
+});
+
+test("7B attaches a needs-input weighing block before price and collects the buyer figure", () => {
+  const page = pricedPageWithLateCost();
+  const result = generateSequenceOperations(page, [candidate("7B", "Result and price", 6)]);
+  const attach = result.operations.find((operation) => operation.op === "ATTACH");
+
+  assert.equal(attach?.op, "ATTACH");
+  if (attach?.op === "ATTACH") {
+    assert.equal(attach.anchor.section_id, "price");
+    assert.equal(attach.anchor.element_id, "price:amount");
+    assert.equal(attach.side, "before");
+    assert.equal(attach.status, "needs_input");
+  }
+  assert.ok(result.collect.some((item) => item.item_key === "buyer_result_value"));
+});
+
+test("8A moves a non-hero commit button after ASK_GATE and includes Q when it exists", () => {
+  const sections = [
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("early-ask", 3, ["A"], ["commit_button"], [element("early-ask:button", "commit_button")]),
+    section("cost", 4, ["C"], ["outcome"]),
+    section("consequence", 5, ["Q"], ["outcome"]),
+  ];
+  const result = generateSequenceOperations(intel(sections), [candidate("8A", "Ask", 5)]);
+  const move = result.operations.find((operation) => operation.op === "MOVE");
+
+  assert.equal(move?.op, "MOVE");
+  if (move?.op === "MOVE") {
+    assert.equal(move.element_id, "early-ask:button");
+    assert.equal(move.anchor.section_id, "consequence");
+    assert.deepEqual(move.required_stages, ["C", "Q"]);
+  }
+});
+
+test("8C attaches next-step information after the primary button and collects missing details", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("ask", 2, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("8C", "Ask", 2)]);
+  const attach = result.operations.find((operation) => operation.op === "ATTACH");
+
+  assert.equal(attach?.op, "ATTACH");
+  if (attach?.op === "ATTACH") {
+    assert.equal(attach.anchor.element_id, "ask:button");
+    assert.equal(attach.side, "after");
+    assert.equal(attach.status, "needs_input");
+  }
+  assert.ok(result.collect.some((item) => item.item_key === "after_click_time_result_cost"));
+});
+
+test("8D defers the exact form question after SUBMIT, and flags forms without a submit control", () => {
+  const formSection = section("form", 3, ["A"], ["form"], [
+    element("form:question", "form_question", "What does success look like?"),
+    element("form:submit", "commit_button", "Submit"),
+  ]);
+  const page = intel([section("hero", 1, ["R"], ["hero"]), formSection]);
+  const result = generateSequenceOperations(page, [candidate("8D", "Ask", 3)]);
+  const defer = result.operations.find((operation) => operation.op === "DEFER");
+
+  assert.equal(defer?.op, "DEFER");
+  if (defer?.op === "DEFER") {
+    assert.equal(defer.element_id, "form:question");
+    assert.equal(defer.submit_anchor.element_id, "form:submit");
+  }
+
+  const noSubmit = intel([section("hero", 1, ["R"], ["hero"]), section("form", 2, ["A"], ["form"], [element("form:question", "form_question")])]);
+  const blocked = generateSequenceOperations(noSubmit, [candidate("8D", "Ask", 2)]);
+  assert.equal(blocked.operations.some((operation) => operation.op === "DEFER"), false);
+  assert.ok(blocked.issues.some((issue) => issue.includes("no identifiable submit control")));
+});
+
+test("8E possible is a no-op; confirmed gate moves after a value sample or COLLECTs when absent", () => {
+  const value: MaterialLine = { id: "sample:result:0", type: "result", quote: "A real page sample was generated.", source_section_id: "sample", position: 2, line_index: 0 };
+  const sections = [
+    section("hero", 1, ["R"], ["hero"]),
+    section("sample", 2, ["F"], ["proof"]),
+    section("gate", 3, ["A"], ["commit_button"], [element("gate:login", "commit_button", "Create account to see results")]),
+  ];
+  const page = intel(sections, [value]);
+  assert.deepEqual(generateSequenceOperations(page, [candidate("8E", "Ask", 3, "possible")]).operations, []);
+  const confirmed = generateSequenceOperations(page, [candidate("8E", "Ask", 3)]);
+  const move = confirmed.operations.find((operation) => operation.op === "MOVE");
+  assert.equal(move?.op, "MOVE");
+  if (move?.op === "MOVE") {
+    assert.equal(move.element_id, "gate:login");
+    assert.equal(move.anchor.section_id, "sample");
+  }
+
+  const noSample = generateSequenceOperations(intel([sections[0], sections[2]]), [candidate("8E", "Ask", 2)]);
+  assert.equal(noSample.operations.some((operation) => operation.op === "MOVE"), false);
+  assert.ok(noSample.collect.some((item) => item.item_key === "real_value_sample"));
+});
+
+test("6D possible produces no operation", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"], [element("hero:count", "small_count", "8 members")]),
+    section("mechanism", 2, ["M"], ["mechanism"]),
+    section("proof", 3, ["F"], ["proof"]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("6D", "Proof", 1, "possible")]);
+
+  assert.deepEqual(result.operations, []);
+  assert.deepEqual(result.possible_break_ids, ["6D"]);
+});
+
+test("6D confirmed extracts the exact small-count element after the first proof following MECH", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"], [element("hero:count", "small_count", "8 members")]),
+    section("mechanism", 2, ["M"], ["mechanism"]),
+    section("proof", 3, ["F"], ["proof"]),
+    section("later-proof", 4, ["F"], ["proof"]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("6D", "Proof", 1)]);
+  const extract = result.operations.find((operation) => operation.op === "EXTRACT");
+
+  assert.equal(extract?.op, "EXTRACT");
+  if (extract?.op === "EXTRACT") {
+    assert.equal(extract.source_type, "element");
+    assert.equal(extract.source_element_id, "hero:count");
+    assert.equal(extract.from_section_id, "hero");
+    assert.deepEqual(extract.source_element_ids, ["hero:count"]);
+    assert.equal(extract.anchor.section_id, "proof");
+    assert.equal(extract.anchor.element_id, "proof:proof");
+    assert.deepEqual(extract.block.stage_tags, ["F"]);
+    assert.deepEqual(extract.block.source, { kind: "elements", ids: ["hero:count"] });
+
+    const transformed = applySequenceOperations(page, [extract]);
+    const extractedNode = transformed.nodes.find((node) => node.id === extract.block.id);
+    assert.equal(extractedNode?.echo_source, true);
+    assert.deepEqual(extractedNode?.source_element_ids, ["hero:count"]);
+    assert.ok(transformed.nodes.find((node) => node.id === "hero")?.elements_inside.some((item) => item.id === "hero:count"));
+  }
+});
+
+test("6D missing count creates a needs-input F block and a COLLECT dependency", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("mechanism", 2, ["M"], ["mechanism"]),
+    section("proof", 3, ["F"], ["proof"]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("6D", "Proof", 1)]);
+  const insert = result.operations.find((operation) => operation.op === "INSERT" && operation.rule_ids.includes("6D"));
+
+  assert.equal(insert?.op, "INSERT");
+  if (insert?.op === "INSERT") {
+    assert.equal(insert.status, "needs_input");
+    assert.deepEqual(insert.block.stage_tags, ["F"]);
+    assert.equal(insert.anchor.section_id, "proof");
+    assert.deepEqual(insert.block.source, { kind: "needs_input" });
+  }
+  assert.ok(result.collect.some((item) => item.rule_ids.includes("6D") && item.item_key === "small_count"));
+});
+
+test("6D operation generation is deterministic", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"], [element("hero:count", "small_count", "8 members")]),
+    section("mechanism", 2, ["M"], ["mechanism"]),
+    section("proof", 3, ["F"], ["proof"]),
+  ]);
+  const confirmed = [candidate("6D", "Proof", 1)];
+
+  assert.deepEqual(generateSequenceOperations(page, confirmed), generateSequenceOperations(page, confirmed));
+});
+
+test("disabled 5C is dropped and never generates operations", () => {
+  const result = generateSequenceOperations(intel(baseSections()), [candidate("5C", "Mechanism", 6)]);
+  assert.deepEqual(result.operations, []);
+  assert.deepEqual(result.disabled_dropped, ["5C"]);
+});
+
+test("T14 moves R after HERO, then only the newly exposed positioning violation after C", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("story", 2, [], ["positioning"]),
+    section("recognition", 3, ["R"], ["outcome"]),
+    section("cost", 4, ["C"], ["outcome"]),
+    section("mechanism", 5, ["M"], ["mechanism"]),
+  ]);
+  const rootOps = generateSequenceOperations(page, [candidate("1A", "Recognition", 2)]);
+  const followup1C = generateRuleOneCAfterOneA(page, rootOps.operations);
+  const transformed = applySequenceOperations(page, [...rootOps.operations, ...followup1C]);
+
+  assert.ok(rootOps.operations.some((operation) => operation.op === "MOVE" && operation.rule_ids.includes("1A") && operation.section_id === "recognition"));
+  assert.ok(followup1C.some((operation) => operation.op === "MOVE" && operation.rule_ids.includes("1C") && operation.section_id === "story"));
+  assert.deepEqual(transformed.nodes.map((node) => node.id), ["hero", "recognition", "cost", "story", "mechanism"]);
+});
