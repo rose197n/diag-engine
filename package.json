@@ -7,6 +7,7 @@
     "build": "tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "start": "node --loader ts-node/esm src/index.ts",
+    "api": "node --loader ts-node/esm src/server.ts",
     "test": "tsx --test src/**/*.test.ts"
   },
   "devDependencies": {
