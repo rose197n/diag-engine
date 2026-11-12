@@ -122,6 +122,7 @@ function makeRule(ruleId: RuleId, stage: DecisionStage, test: RuleCheck["test"])
 export function findDecisionBreakCandidates(
   pageDocument: PageDocument,
   taggedSections: TaggedSection[] = [],
+  ruleIds?: readonly RuleId[],
 ): DecisionBreakRecord[] {
   if (pageDocument.coverage === "not_read" || !pageDocument.text.trim()) {
     return [];
@@ -322,8 +323,10 @@ export function findDecisionBreakCandidates(
 
   const candidates: DecisionBreakRecord[] = [];
   const seen = new Set<string>();
+  const selectedRules = ruleIds ? new Set(ruleIds) : null;
 
   for (const rule of rules) {
+    if (selectedRules && !selectedRules.has(rule.ruleId)) continue;
     const matchingSection = rule.test(sections);
     if (!matchingSection) {
       continue;
@@ -394,11 +397,12 @@ export function findDecisionBreakCandidates(
     });
   }
 
-  return candidates.sort((a, b) => {
+  const sortedCandidates = candidates.sort((a, b) => {
     const aIndex = Number.parseInt(a.position.match(/Section (\d+)/)?.[1] ?? "0", 10);
     const bIndex = Number.parseInt(b.position.match(/Section (\d+)/)?.[1] ?? "0", 10);
     return aIndex - bIndex;
-  }).slice(0, 4);
+  });
+  return selectedRules ? sortedCandidates : sortedCandidates.slice(0, 4);
 }
 
 export const breakFinderRuleIds = RULE_IDS;
