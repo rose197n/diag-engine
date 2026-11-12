@@ -16,6 +16,7 @@ import type {
   SequenceAnchor,
 } from "../domain/diagnosis/SequenceOperation.js";
 import { createTransformationState } from "../domain/diagnosis/SequenceOperation.js";
+import { resolveSequenceOperationConflicts } from "./ConflictResolver.js";
 
 function anchorIssue(state: TransformationState, anchor: SequenceAnchor): string | null {
   const anchorIndex = state.nodes.findIndex((item) => item.id === anchor.section_id || item.source_section_ids.includes(anchor.section_id));
@@ -237,14 +238,12 @@ export function applySequenceOperations(
   operations: SequenceOperation[],
 ): TransformationState {
   const state = createTransformationState(sectionIntelligence.sections);
-  const moveCounts = new Map<string, number>();
-  for (const operation of operations) {
-    if (operation.op === "MOVE") moveCounts.set(operation.section_id, (moveCounts.get(operation.section_id) ?? 0) + 1);
+  const resolution = resolveSequenceOperationConflicts(sectionIntelligence, operations);
+  if (resolution.review_reasons.some((reason) => reason.startsWith("Operation cycle detected:"))) {
+    return { ...state, issues: [...state.issues, ...resolution.review_reasons] };
   }
-  const conflicted = new Set([...moveCounts].filter(([, count]) => count > 1).map(([sectionId]) => sectionId));
-  const conflicts = [...conflicted].map((sectionId) => `Multiple MOVE operations target ${sectionId}; conflict resolution is deferred.`);
-  return operations.reduce((current, operation) => {
-    if (operation.op === "MOVE" && conflicted.has(operation.section_id)) return current;
-    return applySequenceOperation(current, operation, sectionIntelligence.material_lines);
-  }, { ...state, issues: [...state.issues, ...conflicts] });
+  return resolution.operations.reduce(
+    (current, operation) => applySequenceOperation(current, operation, sectionIntelligence.material_lines),
+    { ...state, issues: [...state.issues, ...resolution.review_reasons] },
+  );
 }

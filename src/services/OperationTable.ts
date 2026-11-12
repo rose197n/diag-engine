@@ -20,6 +20,7 @@ import { runRecommendedSequenceStateMachine, type StateMachineResult } from "./R
 import type { MaterialLine, SectionIntelligenceResult } from "./SectionIntelligence.js";
 import { lookupAnchor } from "./AnchorResolver.js";
 import { applySequenceOperations } from "./TransformationPrimitives.js";
+import { resolveSequenceOperationConflicts } from "./ConflictResolver.js";
 
 export interface OperationTableResult {
   operations: SequenceOperation[];
@@ -27,6 +28,8 @@ export interface OperationTableResult {
   possible_break_ids: RuleId[];
   disabled_dropped: RuleId[];
   issues: string[];
+  status: "ok" | "needs_review";
+  review_reasons: string[];
 }
 
 const STAGE_ORDER: readonly StageCode[] = ["R", "P", "C", "Q", "M", "F", "D", "A"];
@@ -713,7 +716,9 @@ export function generateSequenceOperations(
   breaks: CandidateBreak[],
   stateMachine: StateMachineResult = runRecommendedSequenceStateMachine(input),
 ): OperationTableResult {
-  const result: OperationTableResult = { operations: [], collect: [], possible_break_ids: [], disabled_dropped: [], issues: [] };
+  const result: OperationTableResult = {
+    operations: [], collect: [], possible_break_ids: [], disabled_dropped: [], issues: [], status: "ok", review_reasons: [],
+  };
   for (const candidate of breaks) {
     addOperationsForBreak(result, candidate, input, stateMachine, breaks);
   }
@@ -722,6 +727,11 @@ export function generateSequenceOperations(
     const selected = costSelector(input);
     addCostRule(result, selected, input, stateMachine, breaks);
   }
+
+  const resolution = resolveSequenceOperationConflicts(input, result.operations, breaks);
+  result.operations = resolution.operations;
+  result.status = resolution.status;
+  result.review_reasons = resolution.review_reasons;
 
   return result;
 }

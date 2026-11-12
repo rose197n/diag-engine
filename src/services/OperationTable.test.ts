@@ -211,6 +211,25 @@ test("4A inserts a Q block immediately after the C block and collects consequenc
   assert.ok(result.collect.some((item) => item.rule_ids.includes("4A") && item.item_key === "consequence_material"));
 });
 
+test("an existing weak consequence stage is briefed instead of duplicated", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("cost", 2, ["C"], ["outcome"]),
+    section("weak-consequence", 3, ["Q"], ["outcome"]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("4A", "Consequence", 3)]);
+  const insert = result.operations.find((operation) => operation.op === "INSERT");
+  const brief = result.operations.find((operation) => operation.op === "BRIEF");
+
+  assert.equal(insert, undefined);
+  assert.equal(brief?.op, "BRIEF");
+  if (brief?.op === "BRIEF") {
+    assert.equal(brief.section_id, "weak-consequence");
+    assert.equal(brief.note_key, "strengthen_q_stage");
+  }
+  assert.equal(result.collect.some((item) => item.item_key === "consequence_material"), true);
+});
+
 test("T4 emits a MOVE for proof before mechanism", () => {
   const page = intel([
     section("hero", 1, ["R"], ["hero"]),
@@ -266,7 +285,7 @@ test("T6 generates separate 1C and 6A moves to their exact anchors", () => {
   if (proofMove?.op === "MOVE") assert.equal(proofMove.anchor.section_id, "mechanism");
 });
 
-test("T7 emits both section moves but defers competing-anchor resolution", () => {
+test("T7 isolates mixed-section moves by element and preserves both destinations", () => {
   const shared = section("story-proof", 3, ["F"], ["positioning", "proof"]);
   const page = intel([
     section("hero", 1, ["R"], ["hero"]),
@@ -285,7 +304,87 @@ test("T7 emits both section moves but defers competing-anchor resolution", () =>
   assert.deepEqual(new Set(moves.map((operation) => operation.anchor.section_id)), new Set(["cost", "mechanism"]));
   const applied = applySequenceOperations(page, result.operations);
   assert.deepEqual(applied.nodes.map((node) => node.id), page.sections.map((item) => item.id));
-  assert.ok(applied.issues.some((issue) => issue.includes("conflict resolution is deferred")));
+  assert.deepEqual(applied.element_dispositions.map((item) => item.element_id).sort(), ["story-proof:positioning", "story-proof:proof"]);
+  assert.deepEqual(applied.nodes.find((node) => node.id === "story-proof")?.elements_inside.map((item) => item.id), [
+    "story-proof:positioning", "story-proof:proof",
+  ]);
+  assert.deepEqual(applied.issues, []);
+});
+
+test("3A resolves caused-by 4A with one combined needs-input block and preserves both COLLECT records", () => {
+  const page = intel([section("hero", 1, ["R"], ["hero"])]);
+  const result = generateSequenceOperations(page, [
+    candidate("4A", "Consequence", 2, "confirmed", "Caused by 3A (Rule 3A)"),
+    candidate("3A", "Cost", 2),
+  ]);
+  const inserts = result.operations.filter((operation) => operation.op === "INSERT");
+
+  assert.equal(inserts.length, 1);
+  assert.equal(inserts[0].op, "INSERT");
+  if (inserts[0].op === "INSERT") {
+    assert.deepEqual(inserts[0].block.stage_tags, ["C", "Q"]);
+    assert.equal(inserts[0].status, "needs_input");
+    assert.deepEqual(new Set(inserts[0].rule_ids), new Set(["3A", "4A"]));
+    assert.deepEqual(inserts[0].block.source, { kind: "needs_input" });
+  }
+  assert.deepEqual(new Set(result.collect.map((item) => item.rule_ids[0])), new Set(["3A", "4A"]));
+  assert.equal(result.status, "ok");
+});
+
+test("1A resolves only the duplicate 8A hero-button demotion", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"], [element("hero:button", "commit_button")]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("early-ask", 3, ["C"], ["commit_button"], [element("early-ask:button", "commit_button")]),
+    section("consequence", 4, ["Q"], ["outcome"]),
+    section("ask", 5, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+  ]);
+  const result = generateSequenceOperations(page, [
+    candidate("1A", "Recognition", 2),
+    candidate("8A", "Ask", 1, "confirmed", "Caused by 1A (Rule 1A)"),
+  ]);
+  const heroDemotions = result.operations.filter((operation) => operation.op === "DEMOTE" && operation.commit_button_id === "hero:button");
+
+  assert.equal(heroDemotions.length, 1);
+  assert.deepEqual(new Set(heroDemotions[0].rule_ids), new Set(["1A", "8A"]));
+  assert.ok(result.operations.some((operation) => operation.op === "MOVE" && operation.element_id === "early-ask:button"));
+});
+
+test("5A mechanism move resolves the caused-by 6A proof move", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("cost", 3, ["C"], ["outcome"]),
+    section("consequence", 4, ["Q"], ["outcome"]),
+    section("proof", 5, ["F"], ["proof"]),
+    section("mechanism", 6, ["M"], ["mechanism"]),
+  ]);
+  const result = generateSequenceOperations(page, [
+    candidate("6A", "Proof", 5, "confirmed", "Caused by 5A (Rule 5A)"),
+    candidate("5A", "Mechanism", 6),
+  ]);
+  const proofMove = result.operations.find((operation) => operation.op === "MOVE" && operation.section_id === "proof");
+  const mechanismMove = result.operations.find((operation) => operation.op === "MOVE" && operation.section_id === "mechanism");
+
+  assert.equal(proofMove, undefined);
+  assert.equal(mechanismMove?.op, "MOVE");
+  assert.ok(mechanismMove?.rule_ids.includes("6A"));
+});
+
+test("hero stays first while the 1A commit-button exception remains a DEMOTE", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"], [element("hero:button", "commit_button")]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("cost", 3, ["C"], ["outcome"]),
+    section("consequence", 4, ["Q"], ["outcome"]),
+    section("ask", 5, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("1A", "Recognition", 2)]);
+  const transformed = applySequenceOperations(page, result.operations);
+
+  assert.equal(transformed.nodes[0].id, "hero");
+  assert.equal(result.operations.some((operation) => operation.op === "MOVE" && operation.section_id === "hero"), false);
+  assert.ok(result.operations.some((operation) => operation.op === "DEMOTE" && operation.commit_button_id === "hero:button"));
 });
 
 test("T8 inserts a needs-input mechanism and COLLECTs the missing steps", () => {
