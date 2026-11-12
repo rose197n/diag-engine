@@ -31,6 +31,7 @@ export interface OperationTableResult {
   issues: string[];
   status: "ok" | "needs_review";
   review_reasons: string[];
+  blocked_operation_ids: string[];
 }
 
 const STAGE_ORDER: readonly StageCode[] = ["R", "P", "C", "Q", "M", "F", "D", "A"];
@@ -718,7 +719,7 @@ export function generateSequenceOperations(
   stateMachine: StateMachineResult = runRecommendedSequenceStateMachine(input),
 ): OperationTableResult {
   const result: OperationTableResult = {
-    operations: [], collect: [], possible_break_ids: [], disabled_dropped: [], issues: [], status: "ok", review_reasons: [],
+    operations: [], collect: [], possible_break_ids: [], disabled_dropped: [], issues: [], status: "ok", review_reasons: [], blocked_operation_ids: [],
   };
   for (const candidate of breaks) {
     addOperationsForBreak(result, candidate, input, stateMachine, breaks);
@@ -733,6 +734,7 @@ export function generateSequenceOperations(
   const hardened = hardenSequenceOperations(input, resolution.operations);
   result.operations = hardened.operations;
   result.collect = hardened.operations.filter((operation): operation is CollectOperation => operation.op === "COLLECT");
+  result.blocked_operation_ids = hardened.blocked_operation_ids;
   result.status = resolution.status === "needs_review" || hardened.review_reasons.length > 0 ? "needs_review" : "ok";
   result.review_reasons = [...resolution.review_reasons, ...hardened.review_reasons];
 

@@ -94,6 +94,7 @@ function makeInput(
     issues: [],
     status: operationStatus,
     review_reasons: operationStatus === "needs_review" ? ["review fixture"] : [],
+    blocked_operation_ids: [],
   };
   const final_state = applySequenceOperations(section_intelligence, operations);
   return {
@@ -222,7 +223,7 @@ test("EXTRACT reason uses the exact locked template", () => {
     id: "section-4:cost:0", type: "cost", quote: "Another month costs 12 hours.", source_section_id: "section-4", position: 4, line_index: 0,
   };
   const operation = extractOperation(line);
-  const output = buildRecommendedSequenceOutput(exactReasonInput(operation, candidate("3B", "Cost")));
+  const output = buildRecommendedSequenceOutput(makeInput(sourceSections, [operation], [candidate("3B", "Cost")], [line]));
 
   assert.equal(output.changes[0].reason,
     "Nothing before Mechanism gives the visitor a description of their own situation and the cost of the problem. This block supplies it. They think ‘The current thought.’ now and can think ‘The target thought.’.”");
@@ -377,7 +378,7 @@ test("no confirmed breaks preserve possible J-breaks and suppress paid reconstru
   const possible = candidate("8E", "Ask", { status: "possible" });
   const output = buildRecommendedSequenceOutput(makeInput(sourceSections, [], [possible]));
 
-  assert.equal(output.status, "no_change");
+  assert.equal(output.status, "needs_review");
   assert.deepEqual(output.changes, []);
   assert.deepEqual(output.recommended_sequence, []);
   assert.deepEqual(output.resulting_path, []);

@@ -58,6 +58,7 @@ export interface RecommendedSequenceOutputInput {
   operation_result: OperationTableResult;
   final_state: TransformationState;
   verification: VerificationResult;
+  operation_lifecycle?: Array<{ operation_id: string; accepted: boolean; applied: boolean }>;
 }
 
 function unique<T>(values: T[]): T[] {
@@ -326,7 +327,11 @@ function isReportedChange(operation: SequenceOperation): boolean {
     operation.op === "ATTACH" || operation.op === "DEFER" || operation.op === "DEMOTE";
 }
 
-function buildChange(operation: SequenceOperation, input: RecommendedSequenceOutputInput): RecommendedSequenceChange {
+function buildChange(
+  operation: SequenceOperation,
+  input: RecommendedSequenceOutputInput,
+  lifecycle?: { accepted: boolean; applied: boolean },
+): RecommendedSequenceChange {
   const affectedSectionIds = unique([
     ...operation.source_section_ids,
     ...(operationSectionId(operation) ? [operationSectionId(operation)!] : []),
@@ -339,11 +344,19 @@ function buildChange(operation: SequenceOperation, input: RecommendedSequenceOut
     ...(operation.op === "DEFER" ? [operation.element_id] : []),
     ...(operation.op === "EXTRACT" && operation.source_element_id ? [operation.source_element_id] : []),
   ]);
+  const findings = verificationForRules(operation.rule_ids, input);
+  const verificationStatus = findings.some((finding) => finding.outcome !== "resolved")
+    ? "failed"
+    : findings.length > 0 ? "verified" : "not_verified";
   return {
     id: operation.operation_id,
     op: operation.op,
     rule_ids: [...operation.rule_ids],
     status: operation.status,
+    proposed: true,
+    accepted: lifecycle?.accepted ?? true,
+    applied: lifecycle?.applied ?? true,
+    verification_status: verificationStatus,
     section_id: changeSectionId(operation),
     affected_section_ids: affectedSectionIds,
     affected_element_ids: affectedElementIds,
@@ -351,8 +364,8 @@ function buildChange(operation: SequenceOperation, input: RecommendedSequenceOut
     from: operationFrom(operation, input),
     to: operationTo(operation, input),
     anchor: anchorName(operation, input) || null,
-    reason: reasonFor(operation, input),
-    verification: verificationForRules(operation.rule_ids, input),
+    reason: lifecycle && (!lifecycle.accepted || !lifecycle.applied) ? "" : reasonFor(operation, input),
+    verification: findings,
   };
 }
 
@@ -367,7 +380,13 @@ function recommendedAction(operation: SequenceOperation): RecommendedSequenceSte
   }
 }
 
-function buildRecommendedStep(operation: SequenceOperation, order: number, input: RecommendedSequenceOutputInput): RecommendedSequenceStep | null {
+function buildRecommendedStep(
+  operation: SequenceOperation,
+  order: number,
+  input: RecommendedSequenceOutputInput,
+  lifecycle?: { accepted: boolean; applied: boolean },
+): RecommendedSequenceStep | null {
+  if (lifecycle && (!lifecycle.accepted || !lifecycle.applied)) return null;
   const action = recommendedAction(operation);
   if (!action) return null;
   const rule = RULE_REGISTRY[operation.rule_ids[0]];
@@ -535,10 +554,20 @@ export function buildRecommendedSequenceOutput(input: RecommendedSequenceOutputI
     ? hardenSequenceOperations(input.section_intelligence, input.operation_result.operations)
     : { operations: [], blocked_operation_ids: [], review_reasons: [] };
   const operations = hardened.operations;
-  const changes = operations.filter(isReportedChange).map((operation) => buildChange(operation, input));
+  const lifecycleByOperation = new Map((input.operation_lifecycle ?? []).map((item) => [item.operation_id, item]));
+  const blockedOperationIds = new Set([...input.operation_result.blocked_operation_ids, ...hardened.blocked_operation_ids]);
+  const hasOperationCycle = input.operation_result.review_reasons.some((reason) => reason.startsWith("Operation cycle detected:"));
+  for (const operation of operations) {
+    if (lifecycleByOperation.has(operation.operation_id)) continue;
+    const accepted = !hasOperationCycle && !blockedOperationIds.has(operation.operation_id);
+    lifecycleByOperation.set(operation.operation_id, { operation_id: operation.operation_id, accepted, applied: accepted });
+  }
+  const changes = operations.filter(isReportedChange).map((operation) =>
+    buildChange(operation, input, lifecycleByOperation.get(operation.operation_id)),
+  );
   let stepOrder = 0;
   const steps = operations.flatMap((operation) => {
-    const step = buildRecommendedStep(operation, stepOrder + 1, input);
+    const step = buildRecommendedStep(operation, stepOrder + 1, input, lifecycleByOperation.get(operation.operation_id));
     if (step) stepOrder += 1;
     return step ? [step] : [];
   });
@@ -548,6 +577,9 @@ export function buildRecommendedSequenceOutput(input: RecommendedSequenceOutputI
     ...input.verification.review_reasons,
     ...input.final_state.issues,
     ...hardened.review_reasons,
+    ...input.breaks.filter((candidate) => candidate.status === "possible" && RULE_REGISTRY[candidate.rule_id].J)
+      .map((candidate) => `Possible J-rule break ${candidate.rule_id} remains unconfirmed and requires review.`),
+    ...input.operation_result.disabled_dropped.map((ruleId) => `Disabled rule ${ruleId} was dropped and requires review.`),
   ]);
   const hasSequenceChange = confirmedBreaks.length > 0 && (changes.length > 0 || input.final_state.briefs.length > 0);
   const status = resolveRecommendedSequenceStatus([

@@ -51,6 +51,10 @@ export interface RecommendedSequenceChange {
   op: SequenceOperation;
   rule_ids: RuleId[];
   status: "ready" | "needs_input";
+  proposed: true;
+  accepted: boolean;
+  applied: boolean;
+  verification_status: "verified" | "failed" | "not_verified";
   section_id: string | null;
   affected_section_ids: string[];
   affected_element_ids: string[];
