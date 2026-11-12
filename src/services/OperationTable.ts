@@ -21,6 +21,7 @@ import type { MaterialLine, SectionIntelligenceResult } from "./SectionIntellige
 import { lookupAnchor } from "./AnchorResolver.js";
 import { applySequenceOperations } from "./TransformationPrimitives.js";
 import { resolveSequenceOperationConflicts } from "./ConflictResolver.js";
+import { hardenSequenceOperations } from "./Phase6EdgeCases.js";
 
 export interface OperationTableResult {
   operations: SequenceOperation[];
@@ -729,9 +730,11 @@ export function generateSequenceOperations(
   }
 
   const resolution = resolveSequenceOperationConflicts(input, result.operations, breaks);
-  result.operations = resolution.operations;
-  result.status = resolution.status;
-  result.review_reasons = resolution.review_reasons;
+  const hardened = hardenSequenceOperations(input, resolution.operations);
+  result.operations = hardened.operations;
+  result.collect = hardened.operations.filter((operation): operation is CollectOperation => operation.op === "COLLECT");
+  result.status = resolution.status === "needs_review" || hardened.review_reasons.length > 0 ? "needs_review" : "ok";
+  result.review_reasons = [...resolution.review_reasons, ...hardened.review_reasons];
 
   return result;
 }

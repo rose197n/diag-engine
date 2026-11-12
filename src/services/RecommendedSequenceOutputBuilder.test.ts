@@ -54,17 +54,24 @@ function makeInput(
     errors: [],
     sections: fixtureSections.map((item, index) => ({ index: index + 1, content: item.content })),
   };
-  const sections: IntelligenceSection[] = fixtureSections.map((item, index) => ({
-    id: `section-${index + 1}`,
-    position: index + 1,
-    label: item.label,
-    stage_tags: item.code ? [item.code] : [],
-    element_type: item.type,
-    elements_inside: [...(item.elements ?? [])],
-    material_line_ids: materialLines.filter((line) => line.source_section_id === `section-${index + 1}`).map((line) => line.id),
-    read_status: "read",
-    mixed: new Set((item.elements ?? []).map((element) => element.type)).size > 1,
-  }));
+  const sections: IntelligenceSection[] = fixtureSections.map((item, index) => {
+    const id = `section-${index + 1}`;
+    const elements = [...(item.elements ?? [])];
+    if (!elements.some((element) => element.type === item.type)) {
+      elements.push({ id: `${id}:${item.type}`, type: item.type, quote: item.content });
+    }
+    return {
+      id,
+      position: index + 1,
+      label: item.label,
+      stage_tags: item.code ? [item.code] : [],
+      element_type: item.type,
+      elements_inside: elements,
+      material_line_ids: materialLines.filter((line) => line.source_section_id === id).map((line) => line.id),
+      read_status: "read",
+      mixed: new Set(elements.map((element) => element.type).filter((type) => !["form_question", "path", "small_count"].includes(type))).size > 1,
+    };
+  });
   const section_intelligence: SectionIntelligenceResult = {
     sections,
     material_lines: materialLines,
@@ -274,6 +281,7 @@ test("DEFER reason uses SUBMIT and the exact after-position template", () => {
   };
   const output = buildRecommendedSequenceOutput(makeInput(fixture, [operation], [candidate("8D", "Ask")]));
 
+  assert.equal(output.changes.length, 1, JSON.stringify(output.review_reasons));
   assert.equal(output.changes[0].reason,
     "What is your goal? at step 2 reaches a visitor who has not been given a clear next step. Placed after SUBMIT, it meets a visitor who has been given a clear next step, so they can think: ‘The target thought.’.”");
 });
@@ -292,6 +300,7 @@ test("6D EXTRACT derives its missing set at the proof destination", () => {
   };
   const output = buildRecommendedSequenceOutput(makeInput(fixture, [operation], [candidate("6D", "Proof")]));
 
+  assert.equal(output.changes.length, 1, JSON.stringify(output.review_reasons));
   assert.ok(output.changes[0].reason.startsWith("Nothing before Proof gives the visitor proof it worked for someone like them."));
 });
 
@@ -362,6 +371,102 @@ test("status distinguishes no_change, ok, and needs_review using locked preceden
     status: "needs_review", review_reasons: ["verification review"],
   }, "needs_review");
   assert.equal(buildRecommendedSequenceOutput(review).status, "needs_review");
+});
+
+test("no confirmed breaks preserve possible J-breaks and suppress paid reconstruction", () => {
+  const possible = candidate("8E", "Ask", { status: "possible" });
+  const output = buildRecommendedSequenceOutput(makeInput(sourceSections, [], [possible]));
+
+  assert.equal(output.status, "no_change");
+  assert.deepEqual(output.changes, []);
+  assert.deepEqual(output.recommended_sequence, []);
+  assert.deepEqual(output.resulting_path, []);
+  assert.equal(output.breaks[0].rule_id, "8E");
+  assert.equal(output.breaks[0].status, "possible");
+});
+
+test("same-section confirmed breaks remain separately traceable after duplicate move collapse", () => {
+  const first: MoveOperation = { ...moveOperation(["1C"]), operation_id: "same-section-first" };
+  const second: MoveOperation = { ...moveOperation(["5A"]), operation_id: "same-section-second" };
+  const output = buildRecommendedSequenceOutput(makeInput(sourceSections, [first, second], [
+    candidate("1C", "Recognition"),
+    candidate("5A", "Mechanism"),
+  ]));
+
+  assert.equal(output.breaks.length, 2);
+  assert.deepEqual(output.current_sequence.find((entry) => entry.section_id === "section-2")?.break_ids, ["1C", "5A"]);
+  assert.equal(output.changes.length, 1);
+  assert.deepEqual(output.changes[0].rule_ids, ["1C", "5A"]);
+  assert.ok(output.breaks.every((item) => item.operation_ids.length === 1));
+});
+
+test("incomplete Part 1 contract returns needs_review without reconstructing or repairing", () => {
+  const fixture = makeInput(sourceSections, [moveOperation()], [candidate("5A", "Mechanism")]);
+  const broken = fixture.section_intelligence.sections[1] as unknown as Record<string, unknown>;
+  delete broken.label;
+  const output = buildRecommendedSequenceOutput(fixture);
+
+  assert.equal(output.status, "needs_review");
+  assert.deepEqual(output.current_sequence, []);
+  assert.deepEqual(output.changes, []);
+  assert.deepEqual(output.recommended_sequence, []);
+  assert.deepEqual(output.resulting_path, []);
+  assert.ok(output.review_reasons.some((reason) => reason.includes("missing required Part 1 fields")));
+});
+
+test("verification failure preserves the applied change and finding without a second pass", () => {
+  const operation = moveOperation();
+  const output = buildRecommendedSequenceOutput(makeInput(sourceSections, [operation], [candidate("5A", "Mechanism")], [], {
+    status: "needs_review",
+    rechecked: ["5A"],
+    findings: [{ rule_id: "5A", outcome: "still_present" }],
+    review_reasons: ["Verified rule 5A is still present."],
+  }));
+
+  assert.equal(output.status, "needs_review");
+  assert.equal(output.changes.length, 1);
+  assert.deepEqual(output.changes[0].verification, [{ rule_id: "5A", outcome: "still_present" }]);
+  assert.deepEqual(output.verification.violations_remaining, ["5A"]);
+});
+
+test("conflicting operations remain visible and require review", () => {
+  const button = { id: "section-2:button", type: "commit_button" as const, quote: "Book a call" };
+  const fixture: FixtureSection[] = [
+    { label: "Hero", stage: "Recognition", code: "R", type: "hero", content: "You post." },
+    { label: "Ask", stage: "Ask", code: "A", type: "commit_button", content: "Book a call", elements: [button] },
+    { label: "Cost", stage: "Cost", code: "C", type: "outcome", content: "Another month costs 12 hours." },
+  ];
+  const moveButton: MoveOperation = {
+    ...moveOperation(["1A"]), operation_id: "move-button", section_id: "section-2", source_section_ids: ["section-2"],
+    source_element_ids: [button.id], element_id: button.id,
+  };
+  const demoteButton: DemoteOperation = {
+    operation_id: "demote-same-button", op: "DEMOTE", rule_ids: ["8A"], source_section_ids: ["section-2"],
+    source_element_ids: [button.id], source_material_line_ids: [], required_stages: ["R", "C"],
+    reason_data: { required_stages: ["R", "C"], missing_stages: ["R", "C"], note_key: "demote" }, status: "ready",
+    source_section_id: "section-2", commit_button_id: button.id, anchor: { section_id: "section-3" },
+  };
+  const output = buildRecommendedSequenceOutput(makeInput(fixture, [moveButton, demoteButton], [
+    candidate("1A", "Recognition"), candidate("8A", "Ask"),
+  ]));
+
+  assert.equal(output.status, "needs_review");
+  assert.deepEqual(output.changes.map((change) => change.id), ["move-button", "demote-same-button"]);
+  assert.ok(output.review_reasons.some((reason) => reason.includes("Conflicting operations for element:section-2:button")));
+});
+
+test("missing material remains traceable and marks output for review", () => {
+  const missing: MaterialLine = {
+    id: "section-4:cost:0", type: "cost", quote: "Unavailable source line.", source_section_id: "section-4", position: 4, line_index: 0,
+  };
+  const operation = extractOperation(missing);
+  const output = buildRecommendedSequenceOutput(makeInput(sourceSections, [operation], [candidate("3B", "Cost")]));
+
+  assert.equal(output.status, "needs_review");
+  assert.equal(output.changes.length, 1);
+  assert.deepEqual(output.changes[0].affected_material_line_ids, [missing.id]);
+  assert.ok(output.review_reasons.some((reason) => reason.includes(`missing material line ${missing.id}`)));
+  assert.equal(output.changes[0].reason.includes(missing.quote), false);
 });
 
 test("multiple operations under one rule are traceable in changes and break output", () => {

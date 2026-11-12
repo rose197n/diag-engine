@@ -17,6 +17,7 @@ import type {
 } from "../domain/diagnosis/SequenceOperation.js";
 import { createTransformationState } from "../domain/diagnosis/SequenceOperation.js";
 import { resolveSequenceOperationConflicts } from "./ConflictResolver.js";
+import { hardenSequenceOperations } from "./Phase6EdgeCases.js";
 
 function anchorIssue(state: TransformationState, anchor: SequenceAnchor): string | null {
   const anchorIndex = state.nodes.findIndex((item) => item.id === anchor.section_id || item.source_section_ids.includes(anchor.section_id));
@@ -197,7 +198,7 @@ function applyBrief(state: TransformationState, operation: BriefOperation): Tran
   }
   return {
     ...state,
-    briefs: [...state.briefs, { rule_id: operation.rule_ids[0], section_id: operation.section_id, note_key: operation.note_key }],
+    briefs: [...state.briefs, ...operation.rule_ids.map((rule_id) => ({ rule_id, section_id: operation.section_id, note_key: operation.note_key }))],
     nodes: [...state.nodes],
   };
 }
@@ -205,12 +206,12 @@ function applyBrief(state: TransformationState, operation: BriefOperation): Tran
 function applyCollect(state: TransformationState, operation: CollectOperation): TransformationState {
   return {
     ...state,
-    collect: [...state.collect, {
+    collect: [...state.collect, ...operation.rule_ids.map((rule_id) => ({
       item_id: operation.item_id,
-      rule_id: operation.rule_ids[0],
+      rule_id,
       item_key: operation.item_key,
       operation_id: operation.operation_id,
-    }],
+    }))],
   };
 }
 
@@ -239,11 +240,16 @@ export function applySequenceOperations(
 ): TransformationState {
   const state = createTransformationState(sectionIntelligence.sections);
   const resolution = resolveSequenceOperationConflicts(sectionIntelligence, operations);
+  const hardened = hardenSequenceOperations(sectionIntelligence, resolution.operations);
+  const issues = [...resolution.review_reasons, ...hardened.review_reasons];
   if (resolution.review_reasons.some((reason) => reason.startsWith("Operation cycle detected:"))) {
-    return { ...state, issues: [...state.issues, ...resolution.review_reasons] };
+    return { ...state, issues };
   }
-  return resolution.operations.reduce(
-    (current, operation) => applySequenceOperation(current, operation, sectionIntelligence.material_lines),
-    { ...state, issues: [...state.issues, ...resolution.review_reasons] },
+  const blocked = new Set(hardened.blocked_operation_ids);
+  return hardened.operations.reduce(
+    (current, operation) => blocked.has(operation.operation_id)
+      ? current
+      : applySequenceOperation(current, operation, sectionIntelligence.material_lines),
+    { ...state, issues },
   );
 }

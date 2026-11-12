@@ -23,6 +23,8 @@ import { runRecommendedSequenceStateMachine } from "./RecommendedSequenceStateMa
 import type { TaggedSection } from "./SectionTagger.js";
 import type { SectionIntelligenceResult } from "./SectionIntelligence.js";
 import type { OperationTableResult } from "./OperationTable.js";
+import { validateSectionIntelligenceResult } from "./SectionIntelligence.js";
+import { hardenSequenceOperations } from "./Phase6EdgeCases.js";
 
 const STAGE_ORDER: readonly StageCode[] = ["R", "P", "C", "Q", "M", "F", "D", "A"];
 const STAGE_BY_CODE = {
@@ -408,12 +410,12 @@ function buildCurrentSequence(input: RecommendedSequenceOutputInput): CurrentSeq
   });
 }
 
-function buildBreaks(input: RecommendedSequenceOutputInput): RecommendedSequenceBreak[] {
+function buildBreaks(input: RecommendedSequenceOutputInput, operations = input.operation_result.operations): RecommendedSequenceBreak[] {
   const ordered = [...input.breaks].sort((a, b) =>
     b.priority - a.priority || registryOrder(a.rule_id) - registryOrder(b.rule_id) || positionNumber(a.position) - positionNumber(b.position),
   );
   return ordered.map((candidate, index) => {
-    const operationIds = input.operation_result.operations
+    const operationIds = operations
       .filter((operation) => operation.rule_ids.includes(candidate.rule_id))
       .map((operation) => operation.operation_id);
     const verification = verificationForRules([candidate.rule_id], input).map(({ outcome }) => ({ outcome }));
@@ -501,9 +503,41 @@ function buildBriefs(input: RecommendedSequenceOutputInput): SequenceBrief[] {
 }
 
 export function buildRecommendedSequenceOutput(input: RecommendedSequenceOutputInput): RecommendedSequenceOutput {
-  const changes = input.operation_result.operations.filter(isReportedChange).map((operation) => buildChange(operation, input));
+  const validationErrors = validateSectionIntelligenceResult(input.section_intelligence);
+  const validationReviewReasons = unique([
+    ...input.operation_result.issues,
+    ...input.operation_result.review_reasons,
+    ...input.verification.review_reasons,
+    ...validationErrors,
+  ]);
+  if (validationErrors.length > 0) {
+    return {
+      engine_version: "v1",
+      config_version: RECOMMENDED_SEQUENCE_CONFIG.config_version,
+      input_hash: inputHash(input),
+      status: "needs_review",
+      current_sequence: [],
+      breaks: buildBreaks(input, []),
+      root: null,
+      recommended_sequence: [],
+      changes: [],
+      resulting_path: [],
+      collect: buildCollect(input),
+      verification: buildVerification(input),
+      briefs: buildBriefs(input),
+      review_reasons: validationReviewReasons,
+      disabled_dropped: [...input.operation_result.disabled_dropped],
+    };
+  }
+
+  const confirmedBreaks = input.breaks.filter((candidate) => candidate.status === "confirmed");
+  const hardened = confirmedBreaks.length > 0
+    ? hardenSequenceOperations(input.section_intelligence, input.operation_result.operations)
+    : { operations: [], blocked_operation_ids: [], review_reasons: [] };
+  const operations = hardened.operations;
+  const changes = operations.filter(isReportedChange).map((operation) => buildChange(operation, input));
   let stepOrder = 0;
-  const steps = input.operation_result.operations.flatMap((operation) => {
+  const steps = operations.flatMap((operation) => {
     const step = buildRecommendedStep(operation, stepOrder + 1, input);
     if (step) stepOrder += 1;
     return step ? [step] : [];
@@ -513,8 +547,9 @@ export function buildRecommendedSequenceOutput(input: RecommendedSequenceOutputI
     ...input.operation_result.review_reasons,
     ...input.verification.review_reasons,
     ...input.final_state.issues,
+    ...hardened.review_reasons,
   ]);
-  const hasSequenceChange = changes.length > 0 || input.final_state.briefs.length > 0;
+  const hasSequenceChange = confirmedBreaks.length > 0 && (changes.length > 0 || input.final_state.briefs.length > 0);
   const status = resolveRecommendedSequenceStatus([
     input.operation_result.status,
     input.verification.status,
@@ -528,13 +563,13 @@ export function buildRecommendedSequenceOutput(input: RecommendedSequenceOutputI
     status,
     current_sequence: buildCurrentSequence(input),
     breaks: buildBreaks(input),
-    root: buildRoot(input.breaks),
+    root: buildRoot(confirmedBreaks),
     recommended_sequence: steps,
     changes,
-    resulting_path: buildResultingPath(input),
-    collect: buildCollect(input),
+    resulting_path: confirmedBreaks.length > 0 ? buildResultingPath(input) : [],
+    collect: confirmedBreaks.length > 0 ? buildCollect(input) : [],
     verification: buildVerification(input),
-    briefs: buildBriefs(input),
+    briefs: confirmedBreaks.length > 0 ? buildBriefs(input) : [],
     review_reasons: reviewReasons,
     disabled_dropped: [...input.operation_result.disabled_dropped],
   };
