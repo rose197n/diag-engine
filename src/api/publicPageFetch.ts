@@ -94,7 +94,10 @@ function requestPinned(url: URL, address: string): Promise<PinnedResponse> {
     const request = httpsRequest(url, {
       method: "GET",
       headers: { Accept: "text/html,application/xhtml+xml" },
-      lookup: (_hostname, _options, callback) => callback(null, address),
+      lookup: (_hostname, options, callback) =>
+  options.all
+    ? callback(null, [{ address, family: 4 }])
+    : callback(null, address, 4),
       servername: url.hostname,
       timeout: REQUEST_TIMEOUT_MS,
       maxHeaderSize: 16 * 1024,
