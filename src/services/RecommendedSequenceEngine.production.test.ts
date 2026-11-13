@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { CandidateBreak } from "../domain/diagnosis/CandidateBreak.js";
+import { adaptDecisionBreak } from "../domain/diagnosis/CandidateBreak.js";
 import type { MoveOperation } from "../domain/diagnosis/SequenceOperation.js";
 import type { PageDocument } from "../domain/page/PageDocument.js";
 import { createTransformationState } from "../domain/diagnosis/SequenceOperation.js";
@@ -10,7 +11,7 @@ import { tagPageDocument } from "./SectionTagger.js";
 import { runRecommendedSequenceStateMachine } from "./RecommendedSequenceStateMachine.js";
 import { finalizeRecommendedSequenceArtifacts, runRecommendedSequenceEngine, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION, RecommendedSequenceEngineExecutionError } from "./RecommendedSequenceEngine.js";
 import { hardenSequenceOperations } from "./Phase6EdgeCases.js";
-import type { OperationTableResult } from "./OperationTable.js";
+import { generateSequenceOperations, type OperationTableResult } from "./OperationTable.js";
 import type { SequenceOperation } from "../domain/diagnosis/SequenceOperation.js";
 import type { RuleId } from "../config/rule-list.js";
 import type { DecisionStage } from "../domain/diagnosis/DecisionBreak.js";
@@ -53,6 +54,76 @@ const passingPage = makePage([
   "Book a strategy call now.",
   "After booking, you will receive a confirmation and the free first call lasts 30 minutes.",
 ]);
+
+const reportedUnrelatedLabels = [
+  "Brad Goh / Trading Geek", "Versus Gravity", "16% → 42%", "Women's sales coach", "Shelley Young",
+  "Creator", "Sam Zia", "ClientNicheBeforeAfter", "Calendar locked", "Continue", "Instagram handle",
+  "Phone", "Email", "Last name", "Trusted by", "followers",
+];
+
+test("reported production labels and procedural contrast produce no 1A break or expanded MOVE", () => {
+  const inputPage = makePage([
+    "I install the organic engine behind founders doing $100k+ per month that turns content into calls.",
+    ...reportedUnrelatedLabels,
+    "I read every application before the call, so we spend it on your account instead of on introductions.",
+  ]);
+  const detected = findDecisionBreakCandidates(inputPage, tagPageDocument(inputPage));
+  assert.ok(!detected.some((candidate) => candidate.rule_id === "1A"));
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  assert.ok(!output.breaks.some((candidate) => candidate.rule_id === "1A"));
+  assert.ok(!output.changes.some((change) => change.rule_ids.includes("1A")));
+});
+
+test("genuine 1A without Recognition inserts R and uses its stage phrase instead of moving unrelated labels", () => {
+  const inputPage = makePage([
+    "A calendar full of qualified calls.",
+    "Unlike alternatives, our system maps the bottleneck.",
+    ...reportedUnrelatedLabels,
+  ]);
+  const tagged = tagPageDocument(inputPage);
+  const intelligence = buildSectionIntelligence(inputPage, tagged);
+  assert.ok(intelligence.sections.every((section) => !section.stage_tags.includes("R")));
+  assert.equal(intelligence.page_facts.last_recognition, null);
+
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  assert.ok(output.breaks.some((candidate) => candidate.rule_id === "1A"));
+  const changes = output.changes.filter((change) => change.rule_ids.includes("1A"));
+  assert.deepEqual(changes.map((change) => change.op), ["INSERT"]);
+  assert.ok(changes[0].reason.includes("gives the visitor a description of their own situation"));
+  assert.ok(!changes[0].reason.includes("has not been given ."));
+});
+
+test("the minimal genuine 1A run retains its R INSERT and COLLECT without a false remaining 1A", () => {
+  const inputPage = makePage(["Hello.", "Our system works, unlike alternatives."]);
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  assert.ok(output.breaks.some((candidate) => candidate.rule_id === "1A"));
+  const insert = output.changes.find((change) => change.op === "INSERT" && change.rule_ids.includes("1A"));
+  assert.ok(insert?.applied);
+  assert.equal(insert.status, "needs_input");
+  assert.ok(output.collect.some((item) => item.rule_id === "1A"));
+  assert.ok(output.verification.findings.some((finding) => finding.rule_id === "1A" && finding.outcome === "resolved"));
+  assert.ok(!output.verification.violations_remaining.includes("1A"));
+});
+
+test("1A expansion reuses genuine Recognition alone and leaves unrelated labels in place", () => {
+  const inputPage = makePage([
+    "A calendar full of qualified calls.",
+    "Unlike alternatives, our system maps the bottleneck.",
+    ...reportedUnrelatedLabels,
+    "You post. Nobody buys.",
+  ]);
+  const tagged = tagPageDocument(inputPage);
+  const intelligence = buildSectionIntelligence(inputPage, tagged);
+  const recognitionId = intelligence.sections.at(-1)!.id;
+  assert.deepEqual(intelligence.sections.filter((section) => section.stage_tags.includes("R")).map((section) => section.id), [recognitionId]);
+
+  const detected = findDecisionBreakCandidates(inputPage, tagged);
+  const selected = scoreAndRankPriorityBreaks(resolveRootCauses(detected)).slice(0, 4).map((record) => adaptDecisionBreak(record));
+  const result = generateSequenceOperations(intelligence, selected);
+  const moves = result.operations.filter((operation): operation is MoveOperation => operation.op === "MOVE" && operation.rule_ids.includes("1A"));
+  assert.deepEqual(moves.map((operation) => operation.section_id), [recognitionId]);
+  assert.ok(!result.operations.some((operation) => operation.op === "INSERT" && operation.rule_ids.includes("1A")));
+});
 
 test("production selection caps four only after all candidates contribute dependencies and priority", () => {
   const inputPage = makePage([

@@ -184,7 +184,10 @@ function stageBefore(operation: SequenceOperation, input: RecommendedSequenceOut
 
 function missingStages(operation: SequenceOperation, input: RecommendedSequenceOutputInput): StageCode[] {
   const before = new Set(stageBefore(operation, input));
-  return operationRequiredStages(operation, input).filter((stage) => !before.has(stage));
+  const missing = operationRequiredStages(operation, input).filter((stage) => !before.has(stage));
+  if (missing.length > 0) return missing;
+  const relevantBreak = ruleBreak(operation.rule_ids, input.breaks);
+  return [relevantBreak ? STAGE_BY_NAME[relevantBreak.stage] : operationStage(operation, input)];
 }
 
 function operationStage(operation: SequenceOperation, input: RecommendedSequenceOutputInput): StageCode {

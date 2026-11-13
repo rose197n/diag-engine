@@ -210,6 +210,36 @@ test("MOVE reason uses the exact locked template and never uses free-text missin
   assert.equal(output.changes[0].reason.includes("UNLOCKED FREE TEXT"), false);
 });
 
+test("empty missing stages fall back to the 1A break stage using the locked MOVE template", () => {
+  const sections: FixtureSection[] = [
+    { label: "Hero", stage: "Recognition", code: "R", type: "hero", content: "You post." },
+    { label: "Recognition", stage: "Recognition", code: "R", type: "outcome", content: "You keep posting but nobody buys." },
+  ];
+  const operation: MoveOperation = {
+    ...moveOperation(["1A"]), required_stages: ["R"],
+    anchor: { section_id: "section-1", name: "HERO" },
+  };
+  const input = makeInput(sections, [operation], [candidate("1A", "Recognition")]);
+  assert.deepEqual(input.state_machine.sections[1].state_before, ["R"]);
+  const output = buildRecommendedSequenceOutput(input);
+  assert.equal(output.changes[0].reason,
+    "Recognition sits at step 2. By then the visitor has not been given a description of their own situation. They think: ‘The current thought.’. Placed after Hero, they arrive having been given a description of their own situation, so they can think: ‘The target thought.’.”");
+  assert.ok(!output.changes[0].reason.includes("UNLOCKED FREE TEXT"));
+});
+
+test("empty missing stages use the break's stage rather than the moved section's stage", () => {
+  const sections: FixtureSection[] = [
+    { label: "Hero", stage: "Recognition", code: "R", type: "hero", content: "You post." },
+    { label: "Recognition", stage: "Recognition", code: "R", type: "outcome", content: "You keep posting but nobody buys." },
+  ];
+  const operation: MoveOperation = {
+    ...moveOperation(["5A"]), required_stages: ["R"],
+    anchor: { section_id: "section-1", name: "HERO" },
+  };
+  const output = buildRecommendedSequenceOutput(makeInput(sections, [operation], [candidate("5A", "Mechanism")]));
+  assert.ok(output.changes[0].reason.includes("has not been given how it works."));
+});
+
 test("INSERT reason uses the exact locked template", () => {
   const operation = insertOperation();
   const output = buildRecommendedSequenceOutput(exactReasonInput(operation, candidate("3A", "Cost")));

@@ -71,7 +71,14 @@ function removeExact(text: string, exact: string): string {
   return index < 0 ? text : `${text.slice(0, index)}${text.slice(index + exact.length)}`.trim();
 }
 
-function buildFinalRuleCheckPage(input: VerificationInput): { page: PageDocument; tagged: TaggedSection[] } {
+function buildFinalRuleCheckPage(input: VerificationInput): {
+  page: PageDocument;
+  tagged: TaggedSection[];
+  structuralRecognitionSections: ReadonlySet<number>;
+} {
+  const insertedRecognitionIds = new Set(input.operations.flatMap((operation) =>
+    operation.op === "INSERT" && operation.block.stage_tags.includes("R") ? [operation.block.id] : [],
+  ));
   const sourceTagById = new Map(input.section_intelligence.sections.map((section, index) => [
     section.id,
     input.original_tagged_sections[index],
@@ -104,7 +111,7 @@ function buildFinalRuleCheckPage(input: VerificationInput): { page: PageDocument
   }
 
   const entries = input.final_state.nodes.flatMap((node) => {
-    if (node.needs_input) return [];
+    if (node.needs_input && !insertedRecognitionIds.has(node.id)) return [];
     const sourceId = node.kind === "section" ? node.id : node.source_section_ids[0];
     const sourceTag = sourceId ? sourceTagById.get(sourceId) : undefined;
     let content = "";
@@ -166,7 +173,11 @@ function buildFinalRuleCheckPage(input: VerificationInput): { page: PageDocument
     content: section.content,
   }));
   const text = pageSections.map((section) => section.content).filter(Boolean).join(" ");
+  const structuralRecognitionSections = new Set(entries.flatMap(({ node }, index) =>
+    node.kind === "block" && node.stage_tags.includes("R") && insertedRecognitionIds.has(node.id) ? [index + 1] : [],
+  ));
   return {
+    structuralRecognitionSections,
     page: {
       ...input.original_page,
       text,
@@ -180,7 +191,7 @@ function buildFinalRuleCheckPage(input: VerificationInput): { page: PageDocument
 export function verifyRecommendedSequence(input: VerificationInput): VerificationResult {
   const rechecked = verifiedRuleIds();
   const finalPage = buildFinalRuleCheckPage(input);
-  const remaining = findDecisionBreakCandidates(finalPage.page, finalPage.tagged, rechecked);
+  const remaining = findDecisionBreakCandidates(finalPage.page, finalPage.tagged, rechecked, finalPage.structuralRecognitionSections);
   const remainingByRule = new Set(remaining.map((candidate) => candidate.rule_id));
   const originalByRule = new Set(input.original_breaks
     .filter((candidate) => candidate.status === "confirmed" && RULE_REGISTRY[candidate.rule_id].verified)

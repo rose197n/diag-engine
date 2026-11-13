@@ -11,6 +11,14 @@ import type { TaggedSection } from "./SectionTagger.js";
 import type { IntelligenceSection, SectionIntelligenceResult } from "./SectionIntelligence.js";
 import { applySequenceOperations } from "./TransformationPrimitives.js";
 import { resolveRecommendedSequenceStatus, verifyRecommendedSequence } from "./Verification.js";
+import { tagPageDocument } from "./SectionTagger.js";
+import { buildSectionIntelligence } from "./SectionIntelligence.js";
+import { findDecisionBreakCandidates } from "./BreakFinder.js";
+import { resolveRootCauses } from "./RootCauseResolver.js";
+import { scoreAndRankPriorityBreaks } from "./PriorityScorer.js";
+import { adaptDecisionBreak } from "../domain/diagnosis/CandidateBreak.js";
+import { generateSequenceOperations } from "./OperationTable.js";
+import type { VerificationInput } from "./Verification.js";
 
 interface FixtureSection {
   stage: DecisionStage;
@@ -117,6 +125,61 @@ function verify(
     operations,
   });
 }
+
+function recognitionInsertInput(): VerificationInput {
+  const contents = ["Hello.", "Our system works, unlike alternatives."];
+  const page: PageDocument = {
+    title: "Inserted Recognition regression", text: contents.join("\n"),
+    sections: contents.map((content, index) => ({ index: index + 1, content })),
+    coverage: "full", wordCount: contents.join(" ").split(/\s+/).length, errors: [],
+  };
+  const tagged = tagPageDocument(page);
+  const intelligence = buildSectionIntelligence(page, tagged);
+  const breaks = scoreAndRankPriorityBreaks(resolveRootCauses(findDecisionBreakCandidates(page, tagged, ["1A"])))
+    .map((record) => adaptDecisionBreak(record));
+  const result = generateSequenceOperations(intelligence, breaks);
+  return {
+    original_page: page, original_tagged_sections: tagged, section_intelligence: intelligence,
+    original_breaks: breaks, operations: result.operations,
+    final_state: applySequenceOperations(intelligence, result.operations),
+  };
+}
+
+test("an inserted R block supplies structural Recognition while its copy remains needs_input and COLLECT", () => {
+  const input = recognitionInsertInput();
+  const original = structuredClone(input);
+  assert.equal(input.original_breaks[0].quote, "Our system works, unlike alternatives.");
+  const block = input.final_state.nodes.find((node) => node.id === "block:1A:recognition");
+  assert.deepEqual(block?.stage_tags, ["R"]);
+  assert.equal(block?.needs_input, true);
+  assert.equal(block?.quote, undefined);
+  assert.ok(input.operations.some((operation) => operation.op === "COLLECT" && operation.rule_ids.includes("1A")));
+
+  const result = verifyRecommendedSequence(input);
+  assert.ok(result.findings.some((finding) => finding.rule_id === "1A" && finding.outcome === "resolved"));
+  assert.ok(!result.findings.some((finding) => finding.rule_id === "1A" && finding.outcome === "still_present"));
+  assert.ok(result.findings.some((finding) => finding.rule_id === "1C" && finding.outcome === "newly_introduced"));
+  assert.deepEqual(input, original, "Verification must not fill copy or consume the COLLECT item");
+});
+
+test("an R INSERT after the comparison cannot resolve 1A", () => {
+  const input = recognitionInsertInput();
+  input.operations = input.operations.map((operation) => operation.op === "INSERT"
+    ? { ...operation, anchor: { section_id: "section-2" } } : operation);
+  input.final_state = applySequenceOperations(input.section_intelligence, input.operations);
+  const result = verifyRecommendedSequence(input);
+  assert.ok(result.findings.some((finding) => finding.rule_id === "1A" && finding.outcome === "still_present"));
+});
+
+test("an unsupported original R tag is not trusted as inserted Recognition", () => {
+  const fixture = makeFixture([
+    { stage: "Recognition", stageCode: "R", content: "Hello.", elementType: "hero" },
+    { stage: "Recognition", stageCode: "R", content: "Email", elementType: "outcome" },
+    { stage: "Mechanism", stageCode: "M", content: "Our system works, unlike alternatives.", elementType: "mechanism" },
+  ]);
+  const result = verify(fixture, [candidate("1A", "Recognition")]);
+  assert.ok(result.findings.some((finding) => finding.rule_id === "1A" && finding.outcome === "still_present"));
+});
 
 test("verified rule is resolved after its transformation is applied", () => {
   const fixture = makeFixture(proofBeforeMechanism);

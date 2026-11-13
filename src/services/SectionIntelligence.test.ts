@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { PageDocument } from "../domain/page/PageDocument.js";
-import type { TaggedSection } from "./SectionTagger.js";
+import { tagPageDocument, type TaggedSection } from "./SectionTagger.js";
 import {
   assertValidSectionIntelligenceResult,
   buildSectionIntelligence,
@@ -37,6 +37,64 @@ function fixture() {
   ];
   return buildSectionIntelligence(page, tagged);
 }
+
+test("fallback Recognition classifications do not become supplied R stages or LAST_R", () => {
+  const contents = [
+    "A calendar full of qualified calls.", "Brad Goh / Trading Geek", "Versus Gravity", "16% → 42%",
+    "Women's sales coach", "Shelley Young", "Creator", "Sam Zia", "ClientNicheBeforeAfter",
+    "Calendar locked", "Continue", "Instagram handle", "Phone", "Email", "Last name", "Trusted by", "followers",
+  ];
+  const page: PageDocument = {
+    title: "Reported production labels",
+    text: contents.join("\n"),
+    sections: contents.map((content, index) => ({ index: index + 1, content })),
+    coverage: "full", wordCount: 50, errors: [],
+  };
+  const tagged = tagPageDocument(page);
+  assert.ok(tagged.every((section) => section.stage === "Recognition" && section.confidence === "low"));
+  const result = buildSectionIntelligence(page, tagged);
+  assert.ok(result.sections.every((section) => section.stage_tags.length === 0));
+  assert.equal(result.page_facts.last_recognition, null);
+  assert.deepEqual(validateSectionIntelligenceResult(result), []);
+
+  const confidentLabels = buildSectionIntelligence(page, tagged.map((section) => ({ ...section, confidence: "high" })));
+  assert.ok(confidentLabels.sections.every((section) => !section.stage_tags.includes("R")));
+});
+
+test("genuine Recognition remains R based on evidence rather than confidence", () => {
+  const contents = ["A calendar full of qualified calls.", "You post. Nobody buys.", "Email"];
+  const page: PageDocument = {
+    title: "Recognition evidence", text: contents.join("\n"), coverage: "full", wordCount: 15, errors: [],
+    sections: contents.map((content, index) => ({ index: index + 1, content })),
+  };
+  for (const confidence of ["low", "medium", "high"] as const) {
+    const tagged = tagPageDocument(page).map((section) => ({ ...section, confidence }));
+    const result = buildSectionIntelligence(page, tagged);
+    assert.deepEqual(result.sections.map((section) => section.stage_tags), [[], ["R"], []]);
+    assert.equal(result.page_facts.last_recognition, "section-2");
+  }
+});
+
+test("Recognition tags reject procedural states and survive a higher-scoring Cost classification", () => {
+  const cases: Array<{ content: string; primary: TaggedSection["stage"]; stages: string[] }> = [
+    { content: "You are applying.", primary: "Recognition", stages: [] },
+    { content: "You are booking.", primary: "Recognition", stages: [] },
+    { content: "You post. Nobody buys.", primary: "Recognition", stages: ["R"] },
+    { content: "You keep losing deals every month and wasting 12 hours.", primary: "Cost", stages: ["R", "C"] },
+  ];
+  for (const { content, primary, stages } of cases) {
+    const page: PageDocument = {
+      title: "Recognition boundary regression", text: content,
+      sections: [{ index: 1, content }], coverage: "full", wordCount: content.split(/\s+/).length, errors: [],
+    };
+    const tagged = tagPageDocument(page);
+    assert.equal(tagged[0].stage, primary);
+    const result = buildSectionIntelligence(page, tagged);
+    assert.deepEqual(result.sections[0].stage_tags, stages, content);
+    assert.equal(result.page_facts.last_recognition, stages.includes("R") ? "section-1" : null);
+    assert.deepEqual(validateSectionIntelligenceResult(result), []);
+  }
+});
 
 test("SectionIntelligence produces every required Part 1 section and material-line field", () => {
   const result = fixture();

@@ -1,6 +1,7 @@
 import type { PageDocument } from "../domain/page/PageDocument.js";
 import type { TaggedSection } from "./SectionTagger.js";
 import type { StageCode } from "../config/recommended-sequence.js";
+import { hasRecognitionEvidence } from "./RecognitionEvidence.js";
 
 export type SectionReadStatus = "read" | "not read";
 export type SectionElementType =
@@ -225,11 +226,14 @@ export function buildSectionIntelligence(
     const containedTypes = detectedTypes.length > 0 ? detectedTypes : [elementType];
     const elementsInside = detectContainedElements(tagged, id, containedTypes);
     const lines = detectMaterialLines(tagged, id, position);
+    const hasRecognition = hasRecognitionEvidence(tagged.content);
+    const stages: StageCode[] = hasRecognition ? ["R"] : [];
+    if (tagged.stage !== "Recognition") stages.push(STAGE_CODE_BY_TAG[tagged.stage]);
     const section: IntelligenceSection = {
       id,
       position,
       label: detectLabel(tagged),
-      stage_tags: [STAGE_CODE_BY_TAG[tagged.stage]],
+      stage_tags: stages,
       element_type: elementType,
       elements_inside: elementsInside,
       material_line_ids: lines.map((line) => line.id),

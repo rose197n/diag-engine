@@ -2,6 +2,7 @@ import type { DecisionBreakRecord, DecisionStage } from "../domain/diagnosis/Dec
 import { RULE_IDS, RULE_REGISTRY, type RuleId } from "../config/rule-list.js";
 import type { PageDocument } from "../domain/page/PageDocument.js";
 import type { TaggedSection } from "./SectionTagger.js";
+import { recognitionEvidenceOffset } from "./RecognitionEvidence.js";
 
 const ROOT_PLACEHOLDER = "Pending root resolution (deferred)";
 const FIX_PLACEHOLDER = "Sequence fix deferred to later phase.";
@@ -51,12 +52,6 @@ const COST_CUE = /\$\s?\d|\b\d+\s*(hours?|days?|weeks?|months?)\b|\b(wasting|los
 const POSITIONING_CUE = /\b(founder story|my story|our story|about the founder|differentiat\w*|different from|unlike|instead of|rather than|compared with|compared to|versus|vs\.?|positioning|alternatives?|why we|why i started)\b/i;
 const COMMIT_CUE = /\b(book|schedule|apply|buy|purchase|start|join|enroll|register|checkout|reserve|claim|sign\s*up|submit|log\s*in|login|create (?:an? )?account|get started)\b/i;
 
-// A tag (including a high-confidence tag) is not evidence of Recognition.
-// Look for a visitor describing their present situation, rather than a promise,
-// seller statement, label, or invitation. Sentence/clause boundaries keep a
-// seller's "we help you ..." from supplying Recognition.
-const RECOGNITION_CUE = /(?:^|[,:—]\s*|\b(?:but|and)\s+)(you(?:['’]re|\s+are)\s+(?!(?:going to|about to|ready to|here\b|welcome\b|guaranteed\b))(?:(?:still|currently)\s+)?(?:not\s+)?(?:\w+ing\b|stuck\b|frustrated\b|overwhelmed\b|(?:a|an)\s+\w+)|you\s+(?:(?:still|currently|often)\s+)?(?:post|keep|struggle|feel|lose|sell|try|run|build|refresh|check|scroll|open|watch|spend|pay|work|wait|cannot|can['’]t|don['’]t)\b|your\s+(?:(?:current|present|existing)\s+)?(?:workflow|pipeline|situation|inbox|calendar|content|posts|leads|sales|business)\s+(?:is|are|keeps?|gets?|remains?)\b)/i;
-
 interface ReadingLine {
   section: TaggedSection;
   quote: string;
@@ -67,10 +62,13 @@ interface ReadingMatch extends ReadingLine {
   at: number;
 }
 
-function readingLines(sections: TaggedSection[]): ReadingLine[] {
+function readingLines(sections: TaggedSection[], structuralRecognitionSections: ReadonlySet<number>): ReadingLine[] {
   const lines: ReadingLine[] = [];
   let order = 0;
   for (const section of sections) {
+    // Verification supplies these positions only for R blocks created by an
+    // INSERT operation. Their structural stage does not require invented copy.
+    if (structuralRecognitionSections.has(section.sectionIndex)) lines.push({ section, quote: "", order });
     for (const match of section.content.matchAll(/[^.!?;\n]+[.!?;]?/g)) {
       const leadingSpace = match[0].length - match[0].trimStart().length;
       const quote = match[0].trim();
@@ -90,8 +88,38 @@ function firstReadingMatch(lines: ReadingLine[], offset: (line: ReadingLine) => 
 }
 
 function recognitionOffset(line: ReadingLine): number {
-  const match = RECOGNITION_CUE.exec(line.quote);
-  return match ? match.index + match[0].indexOf(match[1]) : -1;
+  return recognitionEvidenceOffset(line.quote);
+}
+
+function positioningEvidenceOffset(line: ReadingLine): number {
+  const text = line.quote;
+  const narrative = /\b(started|built|founded|created|began|left|learned|realized|explains?|describes?)\b/i;
+  const claim = /\b(is|are|do|does|use|uses|provide[sd]?|offer[sd]?|deliver[sd]?|maps?|built|builds?|works?|helps?|grew|achieved|replaces?|focus(?:es)?|differentiat\w*)\b/i;
+  const offer = /\b(product|program|course|curriculum|services?|system|framework|platform|method|approach|offer|process|tool|masterclass|coaching)\b/i;
+  const alternative = /\b(alternatives?|options?|competitors?|agencies|workshops?|templates?|spreadsheets?|manual work|motivational shortcuts|(?:other|traditional|generic|conventional)\s+\w+)\b/i;
+  const sellerClaim = /\b(?:we|I)\s+(?:map|provide|offer|deliver|build|help|replace|solve)\b/i;
+  const resultContext = /\b(founder|client|customer|result)\b/i;
+  const positioningContext = /\b(?:our|my)\s+positioning\b.{0,80}\b(?:different from|unlike|compared with|compared to|focus(?:es)? on|built around|as)\b/i;
+
+  // A cue must describe a story or an asserted difference between offers.
+  // Names such as "Versus Gravity", comparison labels, and procedural choices
+  // do not supply that evidence simply by containing a cue word.
+  for (const match of text.matchAll(new RegExp(POSITIONING_CUE.source, "gi"))) {
+    const cue = match[0];
+    const after = text.slice(match.index + cue.length);
+    if (/story|about the founder|why (?:we|i started)/i.test(cue)) {
+      if (narrative.test(text)) return match.index;
+    } else if (/differentiat|positioning/i.test(cue)) {
+      // The topic word cannot also certify an offer. Require a described
+      // positioning relationship, or differentiation of a concrete offer.
+      if (claim.test(text) && (positioningContext.test(text) || (/differentiat/i.test(cue) && offer.test(text)))) return match.index;
+    } else if (alternative.test(after) && (
+      (claim.test(text) && (offer.test(text) || sellerClaim.test(text) || resultContext.test(text))) || recognitionOffset(line) >= 0
+    )) {
+      return match.index;
+    }
+  }
+  return -1;
 }
 
 function commitOffset(line: ReadingLine): number {
@@ -182,6 +210,7 @@ export function findDecisionBreakCandidates(
   pageDocument: PageDocument,
   taggedSections: TaggedSection[] = [],
   ruleIds?: readonly RuleId[],
+  structuralRecognitionSections: ReadonlySet<number> = new Set(),
 ): DecisionBreakRecord[] {
   if (pageDocument.coverage === "not_read" || !pageDocument.text.trim()) {
     return [];
@@ -192,8 +221,10 @@ export function findDecisionBreakCandidates(
     return [];
   }
 
-  const lines = readingLines(sections);
-  const recognition = firstReadingMatch(lines, recognitionOffset);
+  const lines = readingLines(sections, structuralRecognitionSections);
+  const recognitionForCheck = (line: ReadingLine) =>
+    structuralRecognitionSections.has(line.section.sectionIndex) ? 0 : recognitionOffset(line);
+  const recognition = firstReadingMatch(lines, recognitionForCheck);
   const cost = firstReadingMatch(lines, (line) => {
     const index = line.quote.search(COST_CUE);
     if (index >= 0) return index;
@@ -205,7 +236,7 @@ export function findDecisionBreakCandidates(
 
   const rules: RuleCheck[] = [
     makeRule("1A", "Recognition", () => {
-      const positioning = firstReadingMatch(lines, (line) => line.quote.search(POSITIONING_CUE));
+      const positioning = firstReadingMatch(lines, positioningEvidenceOffset);
       return positioning && (!recognition || positioning.at < recognition.at) ? evidenceSection(positioning) : null;
     }),
     makeRule("1B", "Recognition", (input) => {
@@ -341,7 +372,7 @@ export function findDecisionBreakCandidates(
     makeRule("8A", "Ask", () => {
       if (!firstCommit) return null;
       const problem = firstReadingMatch(lines, (line) => {
-        const at = recognitionOffset(line);
+        const at = recognitionForCheck(line);
         if (at >= 0) return at;
         if (!["Pain", "Cost", "Consequence"].includes(line.section.stage)) return -1;
         // A mixed section's primary tag must not credit its CTA with problem

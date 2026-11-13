@@ -64,7 +64,8 @@ test("T1 passing page validates, emits zero violations, and records the no-chang
   assert.equal(result.status, "no_violations");
   assert.equal(result.state_machine?.violations.length, 0);
   assert.deepEqual(result.state_machine?.sections[0].state_before, []);
-  assert.deepEqual(result.state_machine?.sections[0].state_after, ["R"]);
+  assert.deepEqual(result.state_machine?.sections[0].state_after, []);
+  assert.deepEqual(result.state_machine?.sections[1].state_after, ["R"]);
   assert.deepEqual(result.operations, []);
   assert.deepEqual(input, original);
 });

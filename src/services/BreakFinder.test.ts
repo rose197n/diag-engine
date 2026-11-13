@@ -139,6 +139,54 @@ test("fallback Recognition labels and unrelated solution material do not create 
   assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "1A" || candidate.rule_id === "1C"));
 });
 
+test("1A requires context beyond brand names, labels, metrics, and procedural contrast words", () => {
+  for (const content of [
+    "Versus Gravity",
+    "Versus Studio",
+    "Revenue versus profit",
+    "16% versus 42%",
+    "Founder story",
+    "Positioning",
+    "Form field: alternative contact",
+    "Email instead of phone",
+    "Complete the form rather than booking twice.",
+    "Our platform asks for email instead of phone.",
+    "We use a form instead of other options.",
+    "This field is used instead of other options.",
+    "I read every application before the call, so we spend it on your account instead of on introductions.",
+  ]) {
+    for (const contents of [[content], [content, "You post. Nobody buys."]]) {
+      assert.ok(!detectPage(contents).breaks.some((candidate) => candidate.rule_id === "1A"), content);
+    }
+  }
+});
+
+test("a topical positioning statement is not a 1A assertion about an offer", () => {
+  for (const content of ["Positioning works.", "Our positioning works.", "Positioning works for our system."]) {
+    assert.ok(!detectPage([content]).breaks.some((candidate) => candidate.rule_id === "1A"), content);
+  }
+  const comparison = "Our system works, unlike alternatives.";
+  const candidate = detectPage([comparison]).breaks.find((candidate) => candidate.rule_id === "1A");
+  assert.equal(candidate?.quote, comparison);
+});
+
+test("1A preserves actual comparison, positioning, and founder narrative before Recognition", () => {
+  for (const content of [
+    "Unlike alternatives, our system maps the bottleneck.",
+    "Compared with traditional agencies, we map each pain to its fix.",
+    "Instead of offering motivational shortcuts, the masterclass provides a framework.",
+    "Our positioning is different from other options.",
+    "Our founder story explains why we built this system.",
+    "Why we built this system: we started with a broken process.",
+    "Why I started: I left my agency to build this program.",
+  ]) {
+    const { breaks } = detectPage(["A calendar full of qualified calls.", content, "You post. Nobody buys."]);
+    const candidate = breaks.find((candidate) => candidate.rule_id === "1A");
+    assert.equal(candidate?.quote, content);
+    assert.match(candidate?.position ?? "", /^Section 2 /);
+  }
+});
+
 test("fallback R cannot establish Recognition or hide positioning before genuine Recognition", () => {
   const result = detectPage([
     "Welcome aboard.",
