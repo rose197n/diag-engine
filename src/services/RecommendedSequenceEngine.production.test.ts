@@ -14,6 +14,9 @@ import type { OperationTableResult } from "./OperationTable.js";
 import type { SequenceOperation } from "../domain/diagnosis/SequenceOperation.js";
 import type { RuleId } from "../config/rule-list.js";
 import type { DecisionStage } from "../domain/diagnosis/DecisionBreak.js";
+import { findDecisionBreakCandidates } from "./BreakFinder.js";
+import { resolveRootCauses } from "./RootCauseResolver.js";
+import { scoreAndRankPriorityBreaks } from "./PriorityScorer.js";
 
 function makePage(contents: string[], title = "Production acceptance page"): PageDocument {
   const sections = contents.map((content, index) => ({ index: index + 1, content }));
@@ -50,6 +53,30 @@ const passingPage = makePage([
   "Book a strategy call now.",
   "After booking, you will receive a confirmation and the free first call lasts 30 minutes.",
 ]);
+
+test("production selection caps four only after all candidates contribute dependencies and priority", () => {
+  const inputPage = makePage([
+    "This is the problem. Only 8 members.",
+    "Overthinking, procrastination, imposter syndrome.",
+    "Our process uses a three-step framework.",
+    "Book a strategy call now.",
+  ]);
+  const detected = findDecisionBreakCandidates(inputPage, tagPageDocument(inputPage));
+  assert.ok(detected.length > 4);
+  assert.ok(!detected.slice(0, 4).some((record) => record.rule_id === "3A"));
+
+  const ranked = scoreAndRankPriorityBreaks(resolveRootCauses(detected));
+  assert.equal(ranked[0].rule_id, "3A");
+  assert.equal(ranked[0].priority_score, 8, "The unselected 4A dependent must still contribute to its root's score");
+  assert.deepEqual(ranked.slice(0, 4).map((record) => record.rule_id), ["3A", "1B", "3B", "2A"]);
+
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  assert.equal(output.breaks.length, 4);
+  assert.deepEqual(output.breaks.map((record) => record.rule_id), ranked.slice(0, 4).map((record) => record.rule_id));
+  assert.equal(output.breaks.find((record) => record.rule_id === "3A")?.priority, 8);
+  assert.ok(!output.breaks.some((record) => record.rule_id === "6D"));
+  assert.ok(!output.review_reasons.some((reason) => reason.includes("maximum of 4")));
+});
 
 function candidate(ruleId: RuleId, stage: DecisionStage): CandidateBreak {
   return {

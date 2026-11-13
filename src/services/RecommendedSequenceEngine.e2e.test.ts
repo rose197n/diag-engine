@@ -290,7 +290,7 @@ test("T9 mixed section moves are safely isolated or withheld", () => {
 
 test("T10 verification failure survives final output without a second repair pass", () => {
   const inputPage = page([
-    "Our product provides a powerful framework.",
+    "Unlike alternatives, our product provides a powerful framework.",
     "You post each week and nobody buys.",
     "Another month costs 12 hours.",
     "The longer it continues, the worse it gets.",

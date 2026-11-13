@@ -182,7 +182,7 @@ test("verification evaluates the final transformed node order", () => {
 test("multiple verified rules are checked independently", () => {
   const fixture = makeFixture([
     { stage: "Cost", stageCode: "C", content: "Another month costs 12 hours.", elementType: "outcome" },
-    { stage: "Proof", stageCode: "F", content: "One founder grew from $0 to $24k in 90 days.", elementType: "proof" },
+    { stage: "Proof", stageCode: "F", content: "Unlike alternatives, one founder grew from $0 to $24k in 90 days.", elementType: "proof" },
     { stage: "Mechanism", stageCode: "M", content: "A practical framework explains how it works.", elementType: "mechanism" },
     { stage: "Recognition", stageCode: "R", content: "You post each week and nobody buys.", elementType: "product" },
     { stage: "Consequence", stageCode: "Q", content: "If you wait, the pipeline dries.", elementType: "outcome" },

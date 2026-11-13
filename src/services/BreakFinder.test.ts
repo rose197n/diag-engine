@@ -4,7 +4,7 @@ import test from "node:test";
 import type { DecisionStage } from "../domain/diagnosis/DecisionBreak.js";
 import type { PageDocument } from "../domain/page/PageDocument.js";
 import { breakFinderRuleIds, findDecisionBreakCandidates } from "./BreakFinder.js";
-import type { TaggedSection } from "./SectionTagger.js";
+import { tagPageDocument, type TaggedSection } from "./SectionTagger.js";
 
 test("detects decision breaks when outcome and proof arrive before the required sequence", () => {
   const page: PageDocument = {
@@ -29,7 +29,7 @@ test("detects decision breaks when outcome and proof arrive before the required 
   const breaks = findDecisionBreakCandidates(page, tagged);
   const ruleIds = breaks.map((candidate) => candidate.rule_id);
 
-  assert.ok(ruleIds.includes("1A"));
+  assert.ok(!ruleIds.includes("1A"), "Proof and mechanism alone do not meet the locked 1A condition");
   assert.ok(ruleIds.includes("6A"));
   assert.ok(breaks.length > 0);
   assert.ok(breaks.every((candidate) => candidate.quote.length > 0));
@@ -113,10 +113,153 @@ function runRuleFixture(sections: RuleFixtureSection[]) {
   return findDecisionBreakCandidates(page, tagged);
 }
 
+function detectPage(contents: string[]) {
+  const text = contents.join("\n");
+  const page: PageDocument = {
+    title: "Break detection regression",
+    text,
+    sections: contents.map((content, index) => ({ index: index + 1, content })),
+    coverage: "full",
+    wordCount: text.split(/\s+/).length,
+    errors: [],
+  };
+  const tagged = tagPageDocument(page);
+  return { page, tagged, breaks: findDecisionBreakCandidates(page, tagged) };
+}
+
+test("fallback Recognition labels and unrelated solution material do not create 1A", () => {
+  const result = detectPage([
+    "Sam Zia",
+    "Email",
+    "Last name",
+    "Our platform uses a three-step framework.",
+    "Client result: exceptional growth.",
+  ]);
+  assert.ok(result.tagged.slice(0, 3).every((section) => section.stage === "Recognition" && section.confidence === "low"));
+  assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "1A" || candidate.rule_id === "1C"));
+});
+
+test("fallback R cannot establish Recognition or hide positioning before genuine Recognition", () => {
+  const result = detectPage([
+    "Welcome aboard.",
+    "Our positioning is different from other options.",
+    "You post. Nobody buys.",
+  ]);
+  assert.equal(result.tagged[0].confidence, "low");
+  assert.equal(result.tagged[1].stage, "Recognition");
+  assert.equal(result.tagged[1].confidence, "low");
+  const recognitionBreaks = result.breaks.filter((candidate) => candidate.rule_id === "1A" || candidate.rule_id === "1C");
+  assert.deepEqual(recognitionBreaks.map((candidate) => candidate.rule_id), ["1A"]);
+  assert.equal(recognitionBreaks[0].quote, "Our positioning is different from other options.");
+  assert.match(recognitionBreaks[0].position, /^Section 2 /);
+});
+
+test("1A and 1C use distinct Recognition/Cost intervals, including absent boundaries", () => {
+  const story = "Our founder story explains why we built this system.";
+  const recognition = "You post. Nobody buys.";
+  const cost = "Another month costs 12 hours.";
+  for (const [contents, expected] of [
+    [[story, recognition, cost], ["1A"]],
+    [[story], ["1A"]],
+    [[recognition, story, cost], ["1C"]],
+    [[recognition, story], ["1C"]],
+    [[recognition, cost, story], []],
+    [[story, recognition, "Unlike alternatives, we map the bottleneck.", cost], ["1A", "1C"]],
+  ] as Array<[string[], string[]]>) {
+    const result = detectPage(contents).breaks.filter((candidate) => candidate.rule_id === "1A" || candidate.rule_id === "1C");
+    assert.deepEqual(result.map((candidate) => candidate.rule_id), expected, contents.join("\n"));
+  }
+});
+
+test("a confident R tag or visitor pronoun alone is not Recognition evidence", () => {
+  for (const content of ["We help you build your business.", "You will generate qualified leads.", "Your success starts here."]) {
+    const result = runRuleFixture([
+      { stage: "Recognition", content },
+      { stage: "Mechanism", content: "Our founder story explains why we built this system." },
+    ]);
+    assert.ok(result.some((candidate) => candidate.rule_id === "1A"), content);
+    assert.ok(!result.some((candidate) => candidate.rule_id === "1C"), content);
+  }
+});
+
+test("Recognition evidence in a mixed section counts even when the primary tag differs", () => {
+  const result = runRuleFixture([
+    { stage: "Mechanism", content: "You keep posting but nobody buys. Our founder story explains why we built this system." },
+    { stage: "Cost", content: "Another month costs 12 hours." },
+  ]);
+  assert.ok(!result.some((candidate) => candidate.rule_id === "1A"));
+  const story = result.find((candidate) => candidate.rule_id === "1C");
+  assert.equal(story?.quote, "Our founder story explains why we built this system.");
+  assert.match(story?.position ?? "", /^Section 1 /);
+
+  const mixedCost = runRuleFixture([
+    { stage: "Cost", content: "You keep posting but nobody buys. Our founder story explains why we built this system. Another month costs 12 hours." },
+  ]);
+  assert.ok(mixedCost.some((candidate) => candidate.rule_id === "1C"));
+});
+
+test("positioning and Recognition in one sentence follow their actual order", () => {
+  const before = runRuleFixture([
+    { stage: "Recognition", content: "Unlike alternatives, you keep posting but nobody buys." },
+  ]);
+  assert.deepEqual(before.filter((candidate) => ["1A", "1C"].includes(candidate.rule_id)).map((candidate) => candidate.rule_id), ["1A"]);
+  const after = runRuleFixture([
+    { stage: "Recognition", content: "You keep posting but nobody buys, unlike alternatives." },
+  ]);
+  assert.deepEqual(after.filter((candidate) => ["1A", "1C"].includes(candidate.rule_id)).map((candidate) => candidate.rule_id), ["1C"]);
+});
+
+test("T11 outcome-only hero needs no particular outcome verb", () => {
+  const result = detectPage([
+    "A calendar full of qualified calls.",
+    "You post. Nobody buys.",
+    "Another month costs 12 hours.",
+    "Book a strategy call now.",
+  ]);
+  assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "1A" || candidate.rule_id === "8A"));
+});
+
+test("T13 CTA before Recognition is 8A without manufacturing a 1A hero break", () => {
+  for (const contents of [
+    ["A calendar full of qualified calls.", "Book a strategy call now.", "You post. Nobody buys."],
+    ["A calendar full of qualified calls. Book a strategy call now. You post. Nobody buys."],
+    ["Book a strategy call now. You post. Nobody buys. Another month costs 12 hours."],
+    ["A calendar full of qualified calls. Book a strategy call now. You post. Nobody buys. Another month costs 12 hours."],
+    ["A calendar full of qualified calls.", "Book a strategy call now."],
+  ]) {
+    const result = detectPage(contents).breaks;
+    assert.ok(result.some((candidate) => candidate.rule_id === "8A"), contents.join("\n"));
+    assert.ok(!result.some((candidate) => candidate.rule_id === "1A"), contents.join("\n"));
+  }
+});
+
+test("Recognition before a CTA inside the hero passes while navigation does not count as a CTA", () => {
+  for (const contents of [
+    ["A calendar full of qualified calls. You post. Nobody buys. Book a strategy call now."],
+    ["Navigation menu: Book a call.", "You post. Nobody buys.", "Book a strategy call now."],
+    ["A calendar full of qualified calls.", "You keep posting; book a strategy call now."],
+  ]) {
+    assert.ok(!detectPage(contents).breaks.some((candidate) => candidate.rule_id === "8A"), contents.join("\n"));
+  }
+});
+
+test("detection returns every candidate before selection, including filtered verification checks", () => {
+  const { page, tagged, breaks } = detectPage([
+    "This is the problem. Only 8 members.",
+    "Overthinking, procrastination, imposter syndrome.",
+    "Our process uses a three-step framework.",
+    "Book a strategy call now.",
+  ]);
+  assert.ok(breaks.length > 4);
+  assert.ok(breaks.some((candidate) => candidate.rule_id === "3A" && candidate.position.startsWith("Section 3 ")));
+  assert.deepEqual(findDecisionBreakCandidates(page, tagged, ["3A", "8C"]).map((candidate) => candidate.rule_id), ["3A", "8C"]);
+  assert.deepEqual(findDecisionBreakCandidates(page, tagged, breakFinderRuleIds), breaks);
+});
+
 const ruleFixtures: RuleFixture[] = [
   {
     id: "1A",
-    breaking: [{ stage: "Mechanism", content: "The program curriculum contains nine modules and a proprietary framework." }],
+    breaking: [{ stage: "Mechanism", content: "Unlike alternatives, our program uses a proprietary framework." }],
     passing: [
       { stage: "Recognition", content: "You keep posting, but qualified buyers still do not respond." },
       { stage: "Mechanism", content: "The program uses a three-step framework." },
@@ -137,8 +280,8 @@ const ruleFixtures: RuleFixture[] = [
   {
     id: "1C",
     breaking: [
-      { stage: "Mechanism", content: "Our founder story explains why we built this system." },
       { stage: "Recognition", content: "You are still trying to find customers." },
+      { stage: "Mechanism", content: "Our founder story explains why we built this system." },
     ],
     passing: [
       { stage: "Cost", content: "Another month without a clear process costs missed inquiries." },

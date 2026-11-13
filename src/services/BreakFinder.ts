@@ -44,7 +44,66 @@ function hasProblemCue(text: string): boolean {
 }
 
 function hasCostCue(text: string): boolean {
-  return /\$\s?\d|\b\d+\s*(hours?|days?|weeks?|months?)\b|\b(wasting|losing|missed (sales|revenue|clients|deals)|another month|another week|costs? you|losing deals)\b/i.test(text);
+  return COST_CUE.test(text);
+}
+
+const COST_CUE = /\$\s?\d|\b\d+\s*(hours?|days?|weeks?|months?)\b|\b(wasting|losing|missed (sales|revenue|clients|deals)|another month|another week|costs? you|losing deals)\b/i;
+const POSITIONING_CUE = /\b(founder story|my story|our story|about the founder|differentiat\w*|different from|unlike|instead of|rather than|compared with|compared to|versus|vs\.?|positioning|alternatives?|why we|why i started)\b/i;
+const COMMIT_CUE = /\b(book|schedule|apply|buy|purchase|start|join|enroll|register|checkout|reserve|claim|sign\s*up|submit|log\s*in|login|create (?:an? )?account|get started)\b/i;
+
+// A tag (including a high-confidence tag) is not evidence of Recognition.
+// Look for a visitor describing their present situation, rather than a promise,
+// seller statement, label, or invitation. Sentence/clause boundaries keep a
+// seller's "we help you ..." from supplying Recognition.
+const RECOGNITION_CUE = /(?:^|[,:—]\s*|\b(?:but|and)\s+)(you(?:['’]re|\s+are)\s+(?!(?:going to|about to|ready to|here\b|welcome\b|guaranteed\b))(?:(?:still|currently)\s+)?(?:not\s+)?(?:\w+ing\b|stuck\b|frustrated\b|overwhelmed\b|(?:a|an)\s+\w+)|you\s+(?:(?:still|currently|often)\s+)?(?:post|keep|struggle|feel|lose|sell|try|run|build|refresh|check|scroll|open|watch|spend|pay|work|wait|cannot|can['’]t|don['’]t)\b|your\s+(?:(?:current|present|existing)\s+)?(?:workflow|pipeline|situation|inbox|calendar|content|posts|leads|sales|business)\s+(?:is|are|keeps?|gets?|remains?)\b)/i;
+
+interface ReadingLine {
+  section: TaggedSection;
+  quote: string;
+  order: number;
+}
+
+interface ReadingMatch extends ReadingLine {
+  at: number;
+}
+
+function readingLines(sections: TaggedSection[]): ReadingLine[] {
+  const lines: ReadingLine[] = [];
+  let order = 0;
+  for (const section of sections) {
+    for (const match of section.content.matchAll(/[^.!?;\n]+[.!?;]?/g)) {
+      const leadingSpace = match[0].length - match[0].trimStart().length;
+      const quote = match[0].trim();
+      if (quote) lines.push({ section, quote, order: order + match.index + leadingSpace });
+    }
+    order += section.content.length + 1;
+  }
+  return lines;
+}
+
+function firstReadingMatch(lines: ReadingLine[], offset: (line: ReadingLine) => number): ReadingMatch | null {
+  for (const line of lines) {
+    const index = offset(line);
+    if (index >= 0) return { ...line, at: line.order + index };
+  }
+  return null;
+}
+
+function recognitionOffset(line: ReadingLine): number {
+  const match = RECOGNITION_CUE.exec(line.quote);
+  return match ? match.index + match[0].indexOf(match[1]) : -1;
+}
+
+function commitOffset(line: ReadingLine): number {
+  if (/\b(nav|navigation|menu|footer|secondary link)\b/i.test(line.quote)) return -1;
+  const match = COMMIT_CUE.exec(line.quote);
+  if (!match) return -1;
+  const before = line.quote.slice(0, match.index);
+  return line.section.stage === "Ask" || !before.trim() || /[,:—]\s*$/.test(before) ? match.index : -1;
+}
+
+function evidenceSection(match: ReadingMatch): TaggedSection {
+  return { ...match.section, content: match.quote };
 }
 
 function hasTimeFrame(text: string): boolean {
@@ -133,29 +192,37 @@ export function findDecisionBreakCandidates(
     return [];
   }
 
+  const lines = readingLines(sections);
+  const recognition = firstReadingMatch(lines, recognitionOffset);
+  const cost = firstReadingMatch(lines, (line) => {
+    const index = line.quote.search(COST_CUE);
+    if (index >= 0) return index;
+    // Preserve qualitative Cost tags, but do not let the primary tag put a
+    // later explicit cost line ahead of other material in a mixed section.
+    return line.section.stage === "Cost" && !hasCostCue(line.section.content) ? 0 : -1;
+  });
+  const firstCommit = firstReadingMatch(lines, commitOffset);
+
   const rules: RuleCheck[] = [
-    makeRule("1A", "Recognition", (input) => {
-      const recognitionIndex = findFirstIndex(input, "Recognition");
-      const solutionIndex = findFirstIndex(input, ["Mechanism", "Proof", "Result and price"]);
-      if (solutionIndex === -1) return null;
-      if (recognitionIndex === -1) return input[solutionIndex];
-      const hero = input[0];
-      const isOutcomeOnlyHero = solutionIndex === 0 && recognitionIndex === 1 &&
-        /\b(get|grow|reach|earn|build|increase|achieve|become)\b/i.test(hero.content) &&
-        !/\b(product|program|course|curriculum|module|service|framework|system|proof|client result)\b/i.test(hero.content);
-      return solutionIndex < recognitionIndex && !isOutcomeOnlyHero ? input[solutionIndex] : null;
+    makeRule("1A", "Recognition", () => {
+      const positioning = firstReadingMatch(lines, (line) => line.quote.search(POSITIONING_CUE));
+      return positioning && (!recognition || positioning.at < recognition.at) ? evidenceSection(positioning) : null;
     }),
     makeRule("1B", "Recognition", (input) => {
       const recognition = input.filter((section) => section.stage === "Recognition");
       return recognition.length > 0 && input.some((section) => ["Pain", "Cost", "Consequence"].includes(section.stage)) &&
         !recognition.some((section) => hasPronounFocus(section.content)) ? recognition[0] : null;
     }),
-    makeRule("1C", "Recognition", (input) => {
-      const storyOrPositioning = findFirstMatchingIndex(input, (section) =>
-        /\b(founder story|my story|our story|about the founder|differentiat\w*|different from|unlike|instead of|rather than|compared with|compared to|versus|\bvs\.?\b|positioning|alternative|why we|why i started)\b/i.test(section.content),
-      );
-      const firstCostIndex = findFirstMatchingIndex(input, (section) => section.stage === "Cost" || hasCostCue(section.content));
-      return storyOrPositioning !== -1 && (firstCostIndex === -1 || storyOrPositioning < firstCostIndex) ? input[storyOrPositioning] : null;
+    makeRule("1C", "Recognition", () => {
+      if (!recognition) return null;
+      const positioning = firstReadingMatch(lines, (line) => {
+        const start = Math.max(0, recognition.at - line.order + 1);
+        const match = line.quote.slice(start).search(POSITIONING_CUE);
+        const index = match < 0 ? -1 : start + match;
+        const at = line.order + index;
+        return index >= 0 && at > recognition.at && (!cost || at < cost.at) ? index : -1;
+      });
+      return positioning ? evidenceSection(positioning) : null;
     }),
     makeRule("2A", "Pain", (input) => {
       const problemSections = input.filter((section) => ["Recognition", "Pain"].includes(section.stage) && hasProblemCue(section.content));
@@ -271,11 +338,22 @@ export function findDecisionBreakCandidates(
       const comparedToAlternatives = /\b(vs\.?|versus|compared with|compared to|instead of|alternative|workshop|course)\b/i.test(price.content);
       return hasPrice && (comparedToAlternatives || !hasResultTranslation(price.content)) ? price : null;
     }),
-    makeRule("8A", "Ask", (input) => {
-      const askIndex = findFirstMatchingIndex(input, isCommitAsk);
-      if (askIndex === -1) return null;
-      const problemIndex = findFirstIndex(input, ["Recognition", "Pain", "Cost", "Consequence"]);
-      return problemIndex === -1 || askIndex < problemIndex ? input[askIndex] : null;
+    makeRule("8A", "Ask", () => {
+      if (!firstCommit) return null;
+      const problem = firstReadingMatch(lines, (line) => {
+        const at = recognitionOffset(line);
+        if (at >= 0) return at;
+        if (!["Pain", "Cost", "Consequence"].includes(line.section.stage)) return -1;
+        // A mixed section's primary tag must not credit its CTA with problem
+        // material that the visitor only reads later in that section.
+        const ask = commitOffset(line);
+        const beforeAsk = ask < 0 ? line.quote : line.quote.slice(0, ask);
+        if (hasProblemCue(line.section.content) || hasCostCue(line.section.content)) {
+          return hasProblemCue(beforeAsk) || hasCostCue(beforeAsk) ? 0 : -1;
+        }
+        return ask < 0 ? 0 : -1;
+      });
+      return !problem || firstCommit.at < problem.at ? evidenceSection(firstCommit) : null;
     }),
     makeRule("8B", "Ask", (input) => {
       const paths = input.filter((section) => ["Result and price", "Ask"].includes(section.stage));
@@ -402,7 +480,7 @@ export function findDecisionBreakCandidates(
     const bIndex = Number.parseInt(b.position.match(/Section (\d+)/)?.[1] ?? "0", 10);
     return aIndex - bIndex;
   });
-  return selectedRules ? sortedCandidates : sortedCandidates.slice(0, 4);
+  return sortedCandidates;
 }
 
 export const breakFinderRuleIds = RULE_IDS;

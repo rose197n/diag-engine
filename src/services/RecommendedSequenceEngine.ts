@@ -19,6 +19,7 @@ import { RULE_REGISTRY } from "../config/rule-list.js";
 import type { RuleId } from "../config/rule-list.js";
 import { RECOMMENDED_SEQUENCE_CONFIG } from "../config/recommended-sequence.js";
 import { RECOMMENDED_SEQUENCE_ENGINE_VERSION } from "../config/engine-version.js";
+import { PRIORITY_SCORE_FORMULA } from "../config/priority-weights.js";
 
 function unique(values: string[]): string[] {
   return [...new Set(values)];
@@ -242,7 +243,7 @@ export function runRecommendedSequenceEngine(
   const rooted = runPhase("dependency_resolution", () => resolveRootCauses(detected));
   const ranked = runPhase("priority_scoring", () => scoreAndRankPriorityBreaks(rooted));
   const confirmedJRules = new Set(configuration.confirmed_j_rule_ids ?? []);
-  const breaks = runPhase("candidate_adaptation", () => ranked.map((record) => adaptDecisionBreak(record,
+  const breaks = runPhase("candidate_adaptation", () => ranked.slice(0, PRIORITY_SCORE_FORMULA.maxBreaks).map((record) => adaptDecisionBreak(record,
     confirmedJRules.has(record.rule_id as RuleId) ? "confirmed" : undefined,
   )));
   const phaseOne = runPhase("phase_one_contract_validation", () => runRecommendedSequenceEnginePhaseOne({
