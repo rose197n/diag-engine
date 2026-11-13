@@ -159,6 +159,8 @@ export function createDiagnoseServer(options: DiagnoseServerOptions = {}): Serve
       if (error instanceof UnsafePageUrlError) {
         requestFailure(response, { status: 400, code: "invalid_url", message: error.message });
       } else if (error instanceof PublicPageFetchError) {
+        console.error("Public page fetch failed:", error);
+        console.error("Cause:", error.cause);
         requestFailure(response, { status: 502, code: "upstream_fetch_failed", message: "The requested page could not be fetched safely." });
       } else {
         requestFailure(response, { status: 500, code: "internal_error", message: "Diagnosis could not be completed." });
