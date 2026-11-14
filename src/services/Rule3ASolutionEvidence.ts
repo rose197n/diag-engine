@@ -35,6 +35,13 @@ interface ClauseScope {
   children: ClauseScope[];
   antecedent?: NominalSpan;
   inheritedSubject: boolean;
+  mechanismContext?: MechanismContext;
+}
+
+interface MechanismContext {
+  referent: NominalSpan;
+  ownership: "page";
+  basis: "explicit-owner" | "offered-to-visitor";
 }
 
 interface Predicate {
@@ -74,6 +81,11 @@ interface ScopedCandidate {
 
 interface ControlledCandidate extends ScopedCandidate {
   actor: NominalSpan;
+  mechanismBinding?: {
+    context: MechanismContext;
+    subject: NominalSpan;
+    relation: "component-function" | "passive-patient" | "subject-reference";
+  };
 }
 
 interface PredicateCandidate extends ControlledCandidate {
@@ -117,6 +129,7 @@ const PREPOSITION = /^(?:with|without|of|for|from|in|on|at|after|before|through|
 const COORDINATOR = /^(?:and|or|but|then|&)$/i;
 const AUXILIARY = /^(?:can|could|will|would|shall|should|may|might|must|do|does|did|have|has|had)$/i;
 const COPULA = /^(?:is|are|was|were|be|been)$/i;
+const GET_PASSIVE = /^(?:get|gets|got|gotten|getting)$/i;
 // Existing solution cues supply semantic frames, not proximity-based matches.
 const DESCRIPTION = /^(?:provides?|offers?|includes?|contains?|helps?|automates?|maps?|turns?|connects?|works?|uses?|delivers?)$/i;
 const RELATIONAL = /^(?:works?|helps?|connects?|turns?)$/i;
@@ -442,17 +455,19 @@ function parsePredicate(tokens: Token[], index: number, infinitive = false): Pre
   while (tokens[next] && isPredicateAdverb(tokens[next])) next += 1;
   // Resolve the whole auxiliary chain before exposing a lexical predicate.
   // Nominal complements (including participial modifiers) stay nominal.
-  while (tokens[next] && (AUXILIARY.test(verb.word) || COPULA.test(verb.word))) {
+  while (tokens[next] && (AUXILIARY.test(verb.word) || COPULA.test(verb.word) || GET_PASSIVE.test(verb.word))) {
     const nominalPossession = /^(?:have|has|had)$/i.test(verb.word) && hasClass(tokens[next], /^JJ/) &&
       tokens[next + 1] && !DETERMINER.test(tokens[next + 1].word) && !PRONOUN.test(tokens[next + 1].word) &&
       !PREPOSITION.test(tokens[next + 1].word) && nominalSpan(complementMaterial(tokens.slice(next))) !== undefined;
     const participle = hasClass(tokens[next], /^(?:VBN|VBG)$/) &&
       [...lexicalSenses(tokens[next])].some((sense) => sense.startsWith("verb."));
-    const passive = COPULA.test(verb.word) && hasClass(tokens[next], /^VBN$/) && tokens[next + 1] &&
-      (PREPOSITION.test(tokens[next + 1].word) || DETERMINER.test(tokens[next + 1].word) ||
-        PRONOUN.test(tokens[next + 1].word) || hasClass(tokens[next + 1], /^RP$/));
+    const passive = (COPULA.test(verb.word) || GET_PASSIVE.test(verb.word)) && hasClass(tokens[next], /^VBN$/) &&
+      (GET_PASSIVE.test(verb.word) || (tokens[next + 1] &&
+        (PREPOSITION.test(tokens[next + 1].word) || DETERMINER.test(tokens[next + 1].word) ||
+          PRONOUN.test(tokens[next + 1].word) || hasClass(tokens[next + 1], /^RP$/))));
     const progressive = COPULA.test(verb.word) && hasClass(tokens[next], /^VBG$/) && participle;
-    if (nominalPossession || (COPULA.test(verb.word) ? !passive && !progressive : !isFinite(tokens[next]) && !participle)) break;
+    if (nominalPossession || (GET_PASSIVE.test(verb.word) ? !passive : COPULA.test(verb.word) ?
+      !passive && !progressive : !isFinite(tokens[next]) && !participle)) break;
     auxiliaries.push(verb);
     if (passive) voice = "passive";
     index = next;
@@ -1076,6 +1091,91 @@ function productGrounding(product: NominalSpan, methodOwner?: NominalSpan): Grou
   return "unresolved";
 }
 
+/** A heading supplies referential context, never solution evidence. An
+ * unowned noun needs an explicit offered-to-visitor relation; adjacency alone
+ * cannot establish ownership, and explicit third-party owners take precedence. */
+function headingMechanismContext(text: string): MechanismContext | undefined {
+  const tokens = tokensFor(text);
+  if (tokens.some((token) => token.speech || /^[.!?;:\n]$/.test(token.word))) return undefined;
+  const referent = nominalSpan(tokens);
+  if (!referent || AUTHORITY_HEAD.test(referent.head.word)) return undefined;
+  const senses = lexicalSenses(referent.head);
+  if (!PRODUCT.test(referent.head.word) && !OFFER.test(referent.head.word) &&
+      !senses.has("noun.artifact") && !senses.has("noun.process")) return undefined;
+  const owner = ownerGrounding(referent);
+  if (owner === "page") return { referent, ownership: "page", basis: "explicit-owner" };
+  const prefix = referent.tokens.slice(0, referent.tokens.indexOf(referent.head));
+  if (owner === "external" || referent.possessors.length || foreignReference(referent) ||
+      prefix.some((token) => /^(?:your|their|his|her|its)$/i.test(token.word))) return undefined;
+  const recipient = referent.modifiers.find((modifier) => modifier.kind === "prepositional" && modifier.marker.word === "for");
+  if (!recipient) return undefined;
+  const audience = recipient.span;
+  const audiencePrefix = audience.tokens.slice(0, audience.tokens.indexOf(audience.head));
+  const visitor = audience.head.word === "you" || audiencePrefix.some((token) => token.word === "your");
+  const audienceSenses = lexicalSenses(audience.head);
+  const offeredToVisitor = visitor && !audience.possessors.length && !foreignReference(audience) &&
+    (PRONOUN.test(audience.head.word) || PRODUCT.test(audience.head.word) || OFFER.test(audience.head.word) ||
+      audienceSenses.has("noun.group") || audienceSenses.has("noun.person"));
+  return offeredToVisitor ? { referent, ownership: "page", basis: "offered-to-visitor" } : undefined;
+}
+
+/** Bind only a description's own clauses/coordinated clauses. Relative and
+ * reporting children retain their subjects and cannot borrow a product actor. */
+function mechanismDescriptionScope(tokens: Token[], context: MechanismContext): ClauseScope {
+  const material = tokens[0]?.word === "how" ? tokens.slice(1) : tokens;
+  const boundary = material.findIndex((token, index) => index > 0 && token.word === "how" &&
+    (COORDINATOR.test(material[index - 1].word) || material[index - 1].word === ","));
+  const left = boundary < 0 ? material : material.slice(0, boundary).filter((token, index, all) =>
+    index !== all.length - 1 || !COORDINATOR.test(token.word));
+  const scope = buildScope(left, "main").scope;
+  const bind = (clause: ClauseScope) => {
+    clause.mechanismContext = context;
+    for (const child of clause.children) if (child.kind === "main") bind(child);
+  };
+  bind(scope);
+  if (boundary >= 0) scope.children.push(mechanismDescriptionScope(material.slice(boundary), context));
+  return scope;
+}
+
+function functionComponent(subject: NominalSpan): boolean {
+  const subjects = [subject, ...subject.conjuncts.flatMap((conjunct) => argumentMembers(conjunct.span))];
+  if (subjects.some((span) => {
+    const head = identityHead(span);
+    const senses = lexicalSenses(span.head);
+    const explicitOwner = span.possessors.length || span.tokens.slice(0, span.tokens.indexOf(span.head))
+      .some((token) => /^(?:your|their|his|her|its)$/i.test(token.word));
+    return CUSTOMER_ROLE.test(head) || FOREIGN_ROLE.test(head) || ORGANIZATION_ROLE.test(head) ||
+      COMPANY_PERSON_ROLE.test(head) || foreignReference(span) || explicitOwner ||
+      (senses.has("noun.person") && ![...senses].some((sense) => /^noun\.(?:artifact|cognition|communication|object|substance)$/.test(sense)));
+  })) return false;
+  return subjects.some((span) => [...lexicalSenses(span.head)].some((sense) =>
+    /^noun\.(?:artifact|cognition|communication|object|process|quantity|substance)$/.test(sense)));
+}
+
+function mechanismController(candidate: ScopedCandidate): ControlledCandidate | undefined {
+  const context = candidate.scope.mechanismContext;
+  const { predicate } = candidate;
+  const subject = predicate.subject;
+  if (!context || !subject || predicate.verb.speech || predicate.attribution !== "matrix") return undefined;
+  // A named passive agent is authoritative; a heading must not replace a
+  // client/competitor controller or reinterpret a testimonial's agency.
+  if (predicate.voice === "passive" && predicate.passiveAgent) return undefined;
+  // Resolve ownership before lending heading context, including owners in
+  // "of" complements and coordinated subjects. External ownership is final;
+  // already page-grounded subjects retain their own ordinary evidence path.
+  const subjects = [subject, ...subject.conjuncts.flatMap((conjunct) => argumentMembers(conjunct.span))];
+  if (subjects.some((span) => productGrounding(span) !== "unresolved")) return undefined;
+  const reference = subject.head.word === "it" || subject.head.word === context.referent.head.word;
+  if (!reference && !functionComponent(subject)) return undefined;
+  if (reference && (subject.possessors.length || foreignReference(subject) ||
+      subject.tokens.slice(0, subject.tokens.indexOf(subject.head)).some((token) => /^(?:your|their|his|her|its)$/i.test(token.word)))) return undefined;
+  const active = predicate.voice === "passive" ? { ...predicate, subject: context.referent,
+    object: subject, voice: "active" as const, complement: subject.tokens } : predicate;
+  return { ...candidate, actor: context.referent, predicate: active,
+    mechanismBinding: { context, subject, relation: predicate.voice === "passive" ? "passive-patient" :
+      reference ? "subject-reference" : "component-function" } };
+}
+
 /** Candidate discovery has no acceptance authority, including imperatives.
  * A successful nominal parse blocks the former relational-fragment fallback. */
 function scopedCandidates(scope: ClauseScope): ScopedCandidate[] {
@@ -1093,6 +1193,8 @@ function resolveController(candidate: ScopedCandidate): ControlledCandidate | un
   const { predicate } = candidate;
   if (!predicate.subject || predicate.attribution === "unresolved" ||
       (predicate.verb.speech && !predicate.verb.speech.speaker)) return undefined;
+  const contextual = mechanismController(candidate);
+  if (contextual) return contextual;
   if (predicate.voice !== "passive") return { ...candidate, actor: predicate.subject };
   const agent = predicate.passiveAgent;
   if (!agent) {
@@ -1147,6 +1249,10 @@ function productReferences(span: NominalSpan): NominalSpan[] {
 }
 
 function groundReferent(candidate: RoleCandidate): GroundedCandidate | undefined {
+  if (candidate.mechanismBinding) {
+    const { context } = candidate.mechanismBinding;
+    return { ...candidate, referent: context.referent, ownership: context.ownership };
+  }
   // Only subject heads/conjuncts can be product actors; a product inside a
   // client's PP modifier or possessor does not control the predicate.
   const actors = [candidate.actor, ...candidate.actor.conjuncts.flatMap((conjunct) => argumentMembers(conjunct.span))];
@@ -1180,14 +1286,15 @@ function qualify3AEvidence(candidate: ScopedCandidate): Qualifying3AEvidence | u
   return { ...grounded, qualification: "solution-introduction" };
 }
 
-function solutionEvidence(text: string): Qualifying3AEvidence[] {
+function solutionEvidence(text: string, mechanismContext?: MechanismContext): Qualifying3AEvidence[] {
   const tokens = tokensFor(text);
   bindQuotedSpeakers(tokens);
   const evidence: Qualifying3AEvidence[] = [];
   let sentence: Token[] = [];
   const collect = () => {
     if (!sentence.length) return;
-    for (const candidate of scopedCandidates(buildScope(sentence, "main").scope)) {
+    const scope = mechanismContext ? mechanismDescriptionScope(sentence, mechanismContext) : buildScope(sentence, "main").scope;
+    for (const candidate of scopedCandidates(scope)) {
       const qualified = qualify3AEvidence(candidate);
       if (qualified) evidence.push(qualified);
     }
@@ -1211,4 +1318,23 @@ function solutionEvidence(text: string): Qualifying3AEvidence[] {
 
 export function containsRule3ASolutionIntroduction(text: string): boolean {
   return solutionEvidence(text).length > 0;
+}
+
+/** 3A-only section adapter. It preserves actual section boundaries and consumes
+ * heading context for one description only. Neither a hero nor an unrelated
+ * intervening section supplies an inherited offer context. */
+export function rule3ASolutionSectionIndexes(sections: readonly { heading?: string; content: string }[]): ReadonlySet<number> {
+  const result = new Set<number>();
+  let pending: MechanismContext | undefined;
+  for (const [index, section] of sections.entries()) {
+    if (index === 0) continue;
+    const heading = section.heading?.trim();
+    const content = section.content.trim();
+    const own = heading ? headingMechanismContext(heading) : undefined;
+    const context = heading ? own : pending;
+    if (solutionEvidence(`${heading ?? ""} ${content}`).length ||
+        (context && (!heading || heading !== content) && solutionEvidence(content, context).length)) result.add(index);
+    pending = heading && heading === content ? own : undefined;
+  }
+  return result;
 }

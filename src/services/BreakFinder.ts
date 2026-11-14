@@ -3,7 +3,7 @@ import { RULE_IDS, RULE_REGISTRY, type RuleId } from "../config/rule-list.js";
 import type { PageDocument } from "../domain/page/PageDocument.js";
 import type { TaggedSection } from "./SectionTagger.js";
 import { recognitionEvidenceOffset } from "./RecognitionEvidence.js";
-import { containsRule3ASolutionIntroduction } from "./Rule3ASolutionEvidence.js";
+import { rule3ASolutionSectionIndexes } from "./Rule3ASolutionEvidence.js";
 
 const ROOT_PLACEHOLDER = "Pending root resolution (deferred)";
 const FIX_PLACEHOLDER = "Sequence fix deferred to later phase.";
@@ -262,8 +262,9 @@ export function findDecisionBreakCandidates(
       return problemSections[0];
     }),
     makeRule("3A", "Cost", (input) => {
+      const solutionSections = rule3ASolutionSectionIndexes(input);
       const solutionIndex = input.findIndex((section, index) => index > 0 &&
-        containsRule3ASolutionIntroduction(`${section.heading ?? ""} ${section.content}`));
+        solutionSections.has(index));
       if (solutionIndex === -1) return null;
       const recognitionSections = new Set(lines.filter((line) => recognitionForCheck(line) >= 0)
         .map((line) => line.section.sectionIndex));
