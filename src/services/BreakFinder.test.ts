@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { DecisionStage } from "../domain/diagnosis/DecisionBreak.js";
+import { DECISION_SEQUENCE } from "../domain/diagnosis/DecisionSequence.js";
 import type { PageDocument } from "../domain/page/PageDocument.js";
 import { breakFinderRuleIds, findDecisionBreakCandidates } from "./BreakFinder.js";
 import { tagPageDocument, type TaggedSection } from "./SectionTagger.js";
+import { buildSectionIntelligence } from "./SectionIntelligence.js";
+import { lookupAnchor } from "./AnchorResolver.js";
 
 test("detects decision breaks when outcome and proof arrive before the required sequence", () => {
   const page: PageDocument = {
@@ -304,6 +307,999 @@ test("detection returns every candidate before selection, including filtered ver
   assert.deepEqual(findDecisionBreakCandidates(page, tagged, breakFinderRuleIds), breaks);
 });
 
+test("3A keeps a valid Cost-before-solution pass when Recognition appears again later", () => {
+  const result = detectPage([
+    "You post. Nobody buys.",
+    "Another month costs 12 hours.",
+    "Our system maps the workflow.",
+    "You keep posting but nobody buys.",
+  ]);
+  assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"));
+});
+
+test("3A ignores fallback R labels between a valid cost line and the solution", () => {
+  const result = detectPage([
+    "You post. Nobody buys.",
+    "Another month costs 12 hours.",
+    "Trusted by",
+    "Email",
+    "Our system maps the workflow.",
+  ]);
+  assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"));
+});
+
+test("3A excludes the live hero text and intervening proof from the solution boundary", () => {
+  const hero = "I install the organic engine behind founders doing $100k+ per month that turns content into calls.";
+  const solution = "Our system maps the workflow.";
+  const passing = detectPage([
+    hero,
+    "You post. Nobody buys.",
+    "One founder grew from $0 to $24k in 90 days.",
+    "Another month costs 12 hours.",
+    solution,
+  ]);
+  assert.equal(passing.tagged[0].stage, "Proof");
+  assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"));
+
+  const breaking = detectPage([hero, "You post. Nobody buys.", solution]);
+  const candidate = breaking.breaks.find((candidate) => candidate.rule_id === "3A");
+  assert.equal(candidate?.quote, solution);
+  assert.match(candidate?.position ?? "", /^Section 3 /);
+});
+
+test("3A requires a solution introduction rather than proof, price, CTA, or a niche label", () => {
+  for (const content of [
+    "Versus GravityCalisthenics coaches",
+    "One founder grew from $0 to $24k in 90 days.",
+    "The program is $497.",
+    "Book a strategy call now.",
+    "One founder grew from $0 to $24k in 90 days after joining our program.",
+    "Book a call to learn about the program.",
+  ]) {
+    const result = detectPage(["Hello.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A recognizes mixed solution evidence despite a primary Price, Proof, or Ask tag", () => {
+  const cases: Array<{ content: string; primary: DecisionStage }> = [
+    { content: "Our program is $497 and includes a practical framework.", primary: "Result and price" },
+    { content: "Price: $497. Our framework maps each pain to a repair.", primary: "Result and price" },
+    { content: "Founder case study: our program includes personal coaching and daily practice.", primary: "Proof" },
+    { content: "Founder case study: our system maps each missed follow-up to a repair.", primary: "Proof" },
+    { content: "Book a call now. Schedule your place. Our product automates your follow-up.", primary: "Ask" },
+    { content: "Book a call now. Schedule your place. Our system maps the workflow.", primary: "Ask" },
+    { content: "Book a call now. Schedule your place. Step 1: Our program audits your workflow. Step 2: Our program repairs your workflow.", primary: "Ask" },
+  ];
+  for (const { content, primary } of cases) {
+    const breaking = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(breaking.tagged[1].stage, primary, content);
+    const candidate = breaking.breaks.find((candidate) => candidate.rule_id === "3A");
+    assert.equal(candidate?.quote, content);
+    assert.match(candidate?.position ?? "", /^Section 2 /);
+
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", content]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A recognizes both description orders in mixed Price, Proof, and Ask solution sections", () => {
+  const cases: Array<{ prefix: string; primary: DecisionStage }> = [
+    { prefix: "Price: $497.", primary: "Result and price" },
+    { prefix: "Founder case study.", primary: "Proof" },
+    { prefix: "Book a call now. Schedule your place.", primary: "Ask" },
+  ];
+  for (const { prefix, primary } of cases) {
+    for (const description of ["Our framework maps each pain to a repair.", "We use a three-step framework."]) {
+      const content = `${prefix} ${description}`;
+      const breaking = detectPage(["You post. Nobody buys.", content]);
+      assert.equal(breaking.tagged[1].stage, primary, content);
+      const intelligence = buildSectionIntelligence(breaking.page, breaking.tagged);
+      assert.equal(lookupAnchor(intelligence.sections, "FIRST_SOLUTION")?.section_id, "section-2", content);
+      const candidate = breaking.breaks.find((candidate) => candidate.rule_id === "3A");
+      assert.equal(candidate?.quote, content);
+      assert.match(candidate?.position ?? "", /^Section 2 /);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", content]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+    }
+  }
+});
+
+test("3A excludes client usage and result stories from reverse solution evidence", () => {
+  for (const content of [
+    "One founder uses our program and grew from $0 to $24k in 90 days.",
+    "A customer uses our system and grew from $0 to $24k in 90 days.",
+    "One founder uses a three-step framework and grew from $0 to $24k in 90 days.",
+    "Founder case study: a client uses our program.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.tagged[1].stage, "Proof", content);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A does not attach a client-subject verb to a program mentioned as a usage object", () => {
+  for (const content of [
+    "One founder joined our program, works with 12 clients and grew from $0 to $24k in 90 days.",
+    "One founder uses our program and works with 12 clients.",
+    "A customer joined our platform, works with 12 clients and grew from $0 to $24k in 90 days.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.tagged[1].stage, "Proof", content);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A rejects coordinated client actions regardless of the preceding usage verb", () => {
+  for (const content of [
+    "A client joined our program and works with 12 clients.",
+    "A client completed our program and works with 12 clients.",
+    "A client tried our program and works with 12 clients.",
+    "A client finished our practical program and now works with 12 clients.",
+    "A client attended the course, works with 12 clients and grew from $0 to $24k.",
+    "A customer subscribed to our platform and now uses a larger team.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const result = detectPage(["You post. Nobody buys.", `${prefix}${content}`]);
+      assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), `${prefix}${content}`);
+    }
+  }
+});
+
+test("3A keeps intervening modifiers inside the client's coordinated action", () => {
+  for (const content of [
+    "A client completed our program last year and works with 12 clients.",
+    "A client tried our program recently and now works with 12 clients.",
+    "A client completed our program at her own pace and works with 12 clients.",
+    "A client finished our program with a mentor and now works with 12 clients.",
+    "A client completed our program independently but still works with 12 clients.",
+    "A client completed our program without outside assistance, then works with 12 clients.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const contentWithContext = `${prefix}${content}`;
+      const result = detectPage(["You post. Nobody buys.", contentWithContext]);
+      assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), contentWithContext);
+    }
+  }
+});
+
+test("3A does not treat noun-phrase complements as descriptive verbs", () => {
+  for (const content of [
+    "A client completed our program without extra help, then works with 12 clients.",
+    "A client completed our program without help, then works with 12 clients.",
+    "A client completed our program with some help, then works with 12 clients.",
+    "A client completed our program without detailed maps, then works with 12 clients.",
+    "A client completed our program after several turns, then works with 12 clients.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const input = `${prefix}${content}`;
+      const result = detectPage(["You post. Nobody buys.", input]);
+      assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), input);
+    }
+  }
+});
+
+test("3A classifies open-vocabulary modifiers before nominal cue words", () => {
+  for (const content of [
+    "A client completed our program without expert help, then works with 12 clients.",
+    "A client completed our program without specialist help, then works with 12 clients.",
+    "A client completed our program without skilled help, then works with 12 clients.",
+    "A client completed our program without professional help, then works with 12 clients.",
+    "A client completed our program without professional maps, then works with 12 clients.",
+    "A client completed our program without detailed maps, then works with 12 clients.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const input = `${prefix}${content}`;
+      const result = detectPage(["You post. Nobody buys.", input]);
+      assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), input);
+    }
+  }
+});
+
+test("3A distinguishes completed noun phrases from adjective modifiers before predicates", () => {
+  for (const content of [
+    "Our program designed by a professional works with your existing tools.",
+    "Our program designed by an expert works with your existing tools.",
+    "Our program designed by a committed professional works with your existing tools.",
+    "Our program supported by a professional helps you follow up.",
+    "Our services supported by a professional help you follow up.",
+    "Our program designed by a professional maps your workflow.",
+    "Our program runs without professional help and works with your existing tools.",
+    "Our program runs without expert help and works with your existing tools.",
+    "Our program with professional help can automate your workflow.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+});
+
+test("3A retains predicates after definite and indefinite completed noun phrases", () => {
+  for (const content of [
+    "Our program designed by the professional works with your existing tools.",
+    "Our program designed by a professional works with your existing tools.",
+    "Our program designed by an expert works with your existing tools.",
+    "Our program designed by the experienced professional works with your existing tools.",
+    "Our program designed by the professional works with your existing tools and reduces delays.",
+    "Our program with the professional works with your existing tools and reduces delays.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+});
+
+test("3A keeps complements attached to nominal cues before client coordination", () => {
+  for (const content of [
+    "A client completed our program without expert maps with captions, then works with 12 clients.",
+    "A client completed our program without expert maps of local areas, then works with 12 clients.",
+    "A client completed our program without expert maps for each route, then works with 12 clients.",
+    "A client completed our program without expert maps with captions of local areas, then works with 12 clients.",
+    "A client completed our program without the expert maps with captions, then works with 12 clients.",
+    "A client completed our program without professional maps with captions, then works with 12 clients.",
+    "A client completed our program without expert help with setup, then works with 12 clients.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const input = `${prefix}${content}`;
+      const result = detectPage(["You post. Nobody buys.", input]);
+      assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), input);
+    }
+  }
+});
+
+test("3A gives completed nominal object phrases precedence over agreement without coordination", () => {
+  for (const content of [
+    "A client completed our program without the professional maps.",
+    "A client completed our program without expert maps with captions.",
+    "A client completed our program without the detailed maps of local areas.",
+    "A client completed our program without specialist maps for each route.",
+    "A client completed our program without expert turns of phrase.",
+    "A client completed our program without the valuable offers.",
+    "A client completed our program without professional help.",
+    "A client completed our program without expert maps with captions, ready for the next project.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const input = `${prefix}${content}`;
+      const result = detectPage(["You post. Nobody buys.", input]);
+      assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), input);
+    }
+  }
+});
+
+test("3A preserves nominal product-object phrases across temporal adjuncts", () => {
+  for (const content of [
+    "A client completed our program without expert maps yesterday.",
+    "A client completed our program without expert maps recently.",
+    "A client completed our program without expert maps last year.",
+    "A client completed our program without expert maps earlier this month.",
+    "A client completed our program without expert maps a long time ago.",
+    "A client completed our program without expert maps at midnight.",
+    "A client completed our program without the professional maps last week.",
+    "A client completed our program without expert maps with captions yesterday.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const input = `${prefix}${content}`;
+      const result = detectPage(["You post. Nobody buys.", input]);
+      assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), input);
+    }
+  }
+});
+
+test("3A recognizes the product subject inside reported content clauses", () => {
+  for (const content of [
+    "A client says our program designed by a professional works with your existing tools.",
+    "A client reports our program designed by the professional works with your existing tools.",
+    "A founder confirmed our program supported by a professional helps you follow up.",
+    "A client told us our program designed by an expert works with your existing tools.",
+    "A customer explains our framework maps each pain to a repair.",
+    "A member notes our services help you follow up.",
+    "A client discovered that our program designed by a professional works with your existing tools.",
+    "A client reports our program launched last year and works with your existing tools.",
+    "A client says our program works with your existing tools and reduces delays.",
+    "A client reports that we use a three-step framework.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+});
+
+test("3A retains embedded product subjects through completed prepositional modifiers", () => {
+  for (const content of [
+    "A client says our program with expert support works with your existing tools.",
+    "A customer reports our program with professional coaching works with your existing tools.",
+    "A founder confirms our system for independent teams maps your workflow.",
+    "A client explains our program under specialist supervision works with your existing tools.",
+    "A member notes our program with ongoing support for your team works with your existing tools.",
+    "A client says our program with expert help works with your existing tools.",
+    "A client reports our program for founders works with your existing tools.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+});
+
+test("3A resolves modifier heads from the attached predicate rather than suffixes", () => {
+  const cases = [
+    { content: "A client reports our program without detailed street maps yesterday.", solution: false },
+    { content: "A customer mentions our system without annotated route maps recently.", solution: false },
+    { content: "A client says our program with support works with your existing tools.", solution: true },
+    { content: "A client says our program with a professional works with your existing tools.", solution: true },
+    { content: "A founder explains our framework with guidance maps each pain to a repair.", solution: true },
+    { content: "A customer confirms our program with the specialist works with your existing tools.", solution: true },
+  ];
+  for (const { content, solution } of cases) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const input = `${prefix}${content}`;
+      const result = detectPage(["You post. Nobody buys.", input]);
+      assert.equal(result.breaks.some((candidate) => candidate.rule_id === "3A"), solution, input);
+      if (solution) {
+        const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", input]);
+        assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), input);
+      }
+    }
+  }
+});
+
+test("3A gives relative clauses their own subject scope and restores the parent scope", () => {
+  for (const content of [
+    "Our program, whose students work with 12 clients, has many alumni.",
+    "Our platform, which customers use each day, has many fans.",
+    "Our program, where students work with 12 clients, has many alumni.",
+    "Our program, whose students, as a group, work with 12 clients, has many alumni.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of [
+    "Our program, whose students work with 12 clients, includes personal coaching.",
+    "Our platform, which customers use each day, automates follow-up.",
+    "Our program, which includes personal coaching, works with your existing tools.",
+    "A client joined our program, which includes personal coaching.",
+  ]) {
+    const breaking = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", content]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A resolves compound nominal heads independently of the attaching preposition", () => {
+  for (const content of [
+    "Use cases for our platform.",
+    "Work samples from our program.",
+    "Work examples in our program.",
+    "Use-case examples for our framework.",
+    "A client reports use cases for our platform.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of ["Use our framework to qualify leads.", "Our program works with our platform.", "We use examples from our framework.", "We use a mix of services."]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+  }
+});
+
+test("3A resolves noun objects and adjuncts from word roles rather than suffixes", () => {
+  for (const content of [
+    "A client says our program with support automates assembly.",
+    "A customer reports our platform with guidance maps supply.",
+    "A founder confirms our program with support includes assembly.",
+    "A client says our program with support automates local assembly.",
+    "A client says our program with support automates assembly daily.",
+  ]) {
+    const breaking = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", content]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of [
+    "A client reports our program without detailed street maps recently.",
+    "A client reports our program without detailed street maps particularly recently.",
+    "A client reports our program without detailed street maps last week.",
+    "A client reports our program without detailed street maps yesterday.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A preserves comma-separated nominal modifiers while retaining clause boundaries", () => {
+  for (const owner of ["Our small, family-owned company’s", "Our young, privately held agency's", "Our small, independent, family-owned company’s"]) {
+    const introduction = `${owner} program is a six-week course for qualifying leads.`;
+    const breaking = detectPage(["You post. Nobody buys.", introduction]);
+    assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+
+    const testimonial = `A client completed ${owner.toLowerCase()} program and works with 12 clients.`;
+    const result = detectPage(["You post. Nobody buys.", testimonial]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), testimonial);
+  }
+  const introduction = "A founder joined last year, our program is a six-week course for qualifying leads.";
+  assert.equal(detectPage(["You post. Nobody buys.", introduction]).breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+  const testimonial = "A client completed Acme’s program, works with 12 clients.";
+  assert.ok(!detectPage(["You post. Nobody buys.", testimonial]).breaks.some((candidate) => candidate.rule_id === "3A"));
+});
+
+test("3A does not attach a possessed subject's predicate to its product possessor", () => {
+  for (const content of [
+    "Our program’s students work with 12 clients.",
+    "Our platform's customers work with 12 clients.",
+    "Our course’s graduates work with 12 clients.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of [
+    "Our program is a six-week course for qualifying leads.",
+    "Our company’s program works with your existing tools.",
+    "Our program’s framework maps each pain to a repair.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+  }
+});
+
+test("3A rejects compound nominal heads before of while preserving verbal object phrases", () => {
+  for (const content of [
+    "Use cases of our platform.",
+    "Work samples of our program.",
+    "Use-case examples of our framework.",
+    "A client reports use cases of our platform.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of ["We use examples of our framework.", "We use a mix of services.", "We use our complete range of services."]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+  }
+});
+
+test("3A accepts ordinary bare objects across predicate cues without promoting adjuncts", () => {
+  for (const content of [
+    "A client says our program with support maps workflows.",
+    "A customer reports our program with guidance offers coaching.",
+    "A founder confirms our program with support uses exercises.",
+    "A client explains our platform with guidance connects teams.",
+    "A member states our method with support turns problems into solutions.",
+    "A client says our program with support maps yesterday’s workflows.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+  for (const content of [
+    "A client reports our program without detailed street maps yesterday.",
+    "A client reports our program without detailed street maps recently.",
+    "A client reports our program without detailed street maps last week.",
+    "A client reports our program without detailed street maps 2 days ago.",
+    "A client reports our program without detailed street maps a long time ago.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A keeps compound and adjectival possessor modifiers outside predicate evidence", () => {
+  for (const owner of ["Our small family-owned company’s", "Our large employee-owned agency's", "Our small established company’s", "Our small well-established Orion’s"]) {
+    const introduction = `${owner} program is a six-week course for qualifying leads.`;
+    const breaking = detectPage(["You post. Nobody buys.", introduction]);
+    assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+
+    const testimonial = `A client completed ${owner.toLowerCase()} program and works with 12 clients.`;
+    const result = detectPage(["You post. Nobody buys.", testimonial]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), testimonial);
+  }
+  const testimonial = "A full-time client recently completed Acme’s program and works with 12 clients.";
+  assert.ok(!detectPage(["You post. Nobody buys.", testimonial]).breaks.some((candidate) => candidate.rule_id === "3A"));
+});
+
+test("3A preserves reverse predicates through phrase-level author subject modifiers", () => {
+  for (const content of [
+    "We as a team use a three-step framework.",
+    "We in our work use a three-step framework.",
+    "We with our in-house team use a three-step framework.",
+    "We as an agency consistently use a three-step framework.",
+    "A client reports that we as a team use a three-step framework.",
+  ]) {
+    const breaking = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", content]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of ["A client with a team uses our program.", "A client reports use cases of our platform."]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A keeps prepositional product mentions attached to the client subject", () => {
+  for (const content of [
+    "A client from our program works with 12 clients.",
+    "A founder in our course works with 12 clients.",
+    "A customer of our platform works with 12 clients.",
+    "A client with our program works with 12 clients.",
+    "A client from Acme’s program works with 12 clients.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of [
+    "A client reports our program works with your existing tools.",
+    "A client from our program, which includes personal coaching.",
+    "Our program with expert support works with your existing tools.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+  }
+});
+
+test("3A follows prepositional material through coordinated nominal heads", () => {
+  for (const content of [
+    "Uses for and benefits of our program.",
+    "Works from and examples of our program.",
+    "Uses in daily practice and benefits of our platform.",
+    "Uses with and limitations of our services.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of ["We use a mix of services.", "We consistently use a three-step framework.", "Our program works with our platform."]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+  }
+});
+
+test("3A recognizes bare-plural offer complements without accepting predicative proof", () => {
+  for (const content of [
+    "Our services are managed follow-up services.",
+    "Our modules are self-paced courses for qualifying leads.",
+    "Our features are integrated workflow tools.",
+    "A client reports our services are managed follow-up services.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+  for (const content of ["Our services are popular with platforms.", "Our modules are trusted by founders with programs.", "The program is $497."]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A supports bare objects of embedded action predicates without promoting nominal cues", () => {
+  for (const content of [
+    "A client says our program with support automates follow-up.",
+    "A customer reports our program with guidance provides coaching.",
+    "A founder confirms our program with support includes exercises.",
+    "A client explains our platform with guidance contains resources.",
+    "A member states our program with support delivers training.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+  for (const content of [
+    "A client reports our program without detailed street maps yesterday.",
+    "A client completed our program without expert help recently.",
+    "A client uses our program with support and works with 12 clients.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A includes nominal modifiers in possessive subjects without absorbing client actions", () => {
+  for (const owner of ["Our new company’s", "Our established coaching agency's", "Our newly formed company’s", "Our growing support team’s"]) {
+    const introduction = `${owner} program is a six-week course for qualifying leads.`;
+    const breaking = detectPage(["You post. Nobody buys.", introduction]);
+    assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+
+    const object = `A client completed ${owner.toLowerCase()} program and works with 12 clients.`;
+    const result = detectPage(["You post. Nobody buys.", object]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), object);
+  }
+  for (const content of [
+    "A client completed Acme’s program and works with 12 clients.",
+    "A client recently completed North Star’s program and works with 12 clients.",
+    "Our newly established Acme’s program is a six-week course for qualifying leads.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.breaks.some((candidate) => candidate.rule_id === "3A"), content.startsWith("Our"), content);
+  }
+});
+
+test("3A rejects full coordinated nominal of constructions while preserving verbal objects", () => {
+  for (const content of [
+    "Uses and benefits of our program.",
+    "Uses, benefits and limitations of our platform.",
+    "Uses & benefits of our program.",
+    "Works or examples of our program.",
+    "Uses as well as benefits of our services.",
+    "A client reports uses and benefits of our program.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of ["We use a mix of services.", "We use a mix of services.", "We use and maintain a three-step framework."]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+  }
+});
+
+test("3A distinguishes possessive product objects from possessive product subjects", () => {
+  for (const [owner, pageOwned] of [
+    ["Acme’s", false], ["Orion's", false], ["North Star’s", false],
+    ["the clients’", false], ["my client’s", false],
+    ["our company’s", true], ["our agency’s", true],
+  ] as const) {
+    const testimonial = `A client completed ${owner} program and works with 12 clients.`;
+    const result = detectPage(["You post. Nobody buys.", testimonial]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), testimonial);
+
+    const introduction = `${owner} program works with your existing tools.`;
+    const breaking = detectPage(["You post. Nobody buys.", introduction]);
+    assert.equal(breaking.breaks.some((candidate) => candidate.rule_id === "3A"), pageOwned, introduction);
+
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+  }
+});
+
+test("3A recognizes copular product descriptions without promoting price or client predicates", () => {
+  for (const content of [
+    "Our program is a six-week course for qualifying leads.",
+    "Our tool is a managed platform for follow-up.",
+    "Our services are a managed follow-up service.",
+    "A client confirms our program is a six-week course for qualifying leads.",
+    "Our program is a $497 course for qualifying leads.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+  for (const content of [
+    "The program is $497.",
+    "Our program is popular with clients.",
+    "A client completed our program and is now a course creator.",
+    "A client who completed our program is a course creator.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A recognizes adverb-modified reverse introductions and preserves client exclusions", () => {
+  for (const content of [
+    "We consistently use a three-step framework.",
+    "We frequently offer a product for reaching buyers.",
+    "We also use a three-step framework.",
+    "We carefully map each pain through our framework.",
+    "A client reports that we consistently use a three-step framework.",
+  ]) {
+    const breaking = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", content]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+  for (const content of [
+    "A client consistently uses our program.",
+    "A founder frequently uses our framework and works with 12 clients.",
+    "A client reports consistent use of our program.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A rejects reported nominal usage instead of promoting it to a reverse introduction", () => {
+  for (const content of [
+    "A client reports use of our program.",
+    "A customer mentions offers of our services.",
+    "A founder notes works from our program.",
+    "A member reports uses for our platform.",
+    "Use of our program.",
+    "Works of our program.",
+    "A client reports our program without expert maps yesterday.",
+    "A client reports our program without the professional maps.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const input = `${prefix}${content}`;
+      const result = detectPage(["You post. Nobody buys.", input]);
+      assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), input);
+    }
+  }
+});
+
+test("3A preserves genuine reverse introductions in author and reported author clauses", () => {
+  for (const content of [
+    "We use a three-step framework.",
+    "Use our three-step framework.",
+    "We offer a product for reaching buyers.",
+    "Our program works with our platform.",
+    "A client reports that we use a three-step framework.",
+    "A customer explains we offer a product for reaching buyers.",
+    "A founder notes that we provide a platform for follow-up.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+});
+
+test("3A does not mistake a reporting predicate's nominal object for an embedded product subject", () => {
+  for (const content of [
+    "A client reports our program without expert maps yesterday.",
+    "A client mentioned our program without expert maps with captions.",
+    "A client says a founder completed our program without expert maps recently.",
+    "A client explained that a founder completed our program without the professional maps last year.",
+    "A client completed our program last year and works with 12 clients.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const input = `${prefix}${content}`;
+      const result = detectPage(["You post. Nobody buys.", input]);
+      assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), input);
+    }
+  }
+});
+
+test("3A finds genuine agreeing predicates after a testimonial's nominal object phrase", () => {
+  for (const testimonial of [
+    "A client completed our program without the professional maps.",
+    "A client completed our program without expert maps with captions.",
+  ]) {
+    for (const description of [
+      "Our program maps your workflow.",
+      "Our system works with your existing tools.",
+      "Our services help you follow up.",
+      "Our program designed by the professional works with your existing tools.",
+      "Our program with expert guidance works with your existing tools.",
+      "We use a three-step framework.",
+    ]) {
+      const breaking = detectPage(["You post. Nobody buys.", testimonial, description]);
+      const candidate = breaking.breaks.find((candidate) => candidate.rule_id === "3A");
+      assert.equal(candidate?.quote, description, `${testimonial} ${description}`);
+      assert.match(candidate?.position ?? "", /^Section 3 /);
+
+      const passing = detectPage(["You post. Nobody buys.", testimonial, "Another month costs 12 hours.", description]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), description);
+    }
+  }
+});
+
+test("3A continues to genuine product predicates after nominal cues with complements", () => {
+  for (const content of [
+    "Our program runs without expert maps with captions, then works with your existing tools.",
+    "Our program runs without expert maps of local areas, then works with your existing tools.",
+    "Our program runs without expert help with setup, then works with your existing tools.",
+    "A client completed our program without expert maps with captions, then works with 12 clients. Our program automates follow-up.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+});
+
+test("3A finds genuine predicates after skipping noun uses of descriptive cue words", () => {
+  for (const content of [
+    "Our program helps teams reach buyers.",
+    "Our services help teams reach buyers.",
+    "Our program is designed to help teams reach buyers.",
+    "Our program runs without extra help and works with your existing tools.",
+    "Our program launched last year and works with your existing tools.",
+    "Our program, without detailed maps, automates follow-up.",
+    "We use a three-step framework.",
+    "A client completed our program without extra help. Our program automates follow-up.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+});
+
+test("3A retains product-subject coordination after intervening modifiers", () => {
+  for (const content of [
+    "Our program launched last year and works with 12 clients.",
+    "Our program launched recently and now works with 12 clients.",
+    "Our program runs at your own pace and works with your existing tools.",
+    "Our program runs independently but still works with your existing tools.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+});
+
+test("3A preserves product-subject and relative-clause descriptions beside client actions", () => {
+  for (const content of [
+    "Our program works with your existing tools.",
+    "Our practical program works with your existing tools.",
+    "Our program is $497 and works with your existing tools.",
+    "A client completed our program, which includes personal coaching.",
+    "A client tried our program that automates follow-up.",
+    "A client tried our program and works with 12 clients. Our program automates follow-up.",
+    "A client completed our program and works with 12 clients. We use a three-step framework.",
+  ]) {
+    for (const prefix of ["", "Founder case study. ", "Price: $497. ", "Book a call now. Schedule your place. "]) {
+      const introduction = `${prefix}${content}`;
+      const breaking = detectPage(["You post. Nobody buys.", introduction]);
+      assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, introduction);
+
+      const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", introduction]);
+      assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+    }
+  }
+});
+
+test("3A preserves offer-subject descriptions independently of nearby testimonial usage", () => {
+  for (const content of [
+    "Founder case study: our practical framework maps each pain to a repair.",
+    "Founder case study: a founder joined last year, our framework maps each pain to a repair.",
+    "One founder joined our program, which includes personal coaching.",
+    "One founder joined our program, works with 12 clients and grew from $0 to $24k in 90 days. Our framework maps each pain to a repair.",
+  ]) {
+    const breaking = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(breaking.tagged[1].stage, "Proof", content);
+    assert.equal(breaking.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, content);
+
+    const passing = detectPage(["You post. Nobody buys.", "Another month costs 12 hours.", content]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A still finds an actual introduction following client usage evidence", () => {
+  const proof = "One founder uses our program and grew from $0 to $24k in 90 days.";
+  for (const introduction of ["Our framework maps each pain to a repair.", "We use a three-step framework."]) {
+    const breaking = detectPage(["You post. Nobody buys.", proof, introduction]);
+    const candidate = breaking.breaks.find((candidate) => candidate.rule_id === "3A");
+    assert.equal(candidate?.quote, introduction);
+    assert.match(candidate?.position ?? "", /^Section 3 /);
+
+    const mixed = `${proof} ${introduction}`;
+    const mixedResult = detectPage(["You post. Nobody buys.", mixed]);
+    assert.equal(mixedResult.tagged[1].stage, "Proof");
+    assert.equal(mixedResult.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, mixed);
+
+    const passing = detectPage(["You post. Nobody buys.", proof, "Another month costs 12 hours.", introduction]);
+    assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"), introduction);
+  }
+});
+
+test("3A excludes client usage under fallback Recognition, Proof, Price, and Ask tags", () => {
+  const usage = "A client joined our program and works with 12 clients.";
+  const cases: Array<{ prefix: string; primary: DecisionStage }> = [
+    { prefix: "", primary: "Recognition" },
+    { prefix: "Founder case study. ", primary: "Proof" },
+    { prefix: "Price: $497. ", primary: "Result and price" },
+    { prefix: "Book a call now. Schedule your place. ", primary: "Ask" },
+  ];
+  for (const { prefix, primary } of cases) {
+    const content = `${prefix}${usage}`;
+    const result = detectPage(["You post. Nobody buys.", content]);
+    assert.equal(result.tagged[1].stage, primary, content);
+    if (!prefix) assert.equal(result.tagged[1].confidence, "low");
+    assert.ok(!result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A retains both product-description orders even when they receive fallback Recognition", () => {
+  for (const product of ["Our product helps you reach buyers.", "We offer a product for reaching buyers."]) {
+    const result = detectPage(["You post. Nobody buys.", product]);
+    assert.equal(result.tagged[1].stage, "Recognition", product);
+    assert.equal(result.tagged[1].confidence, "low", product);
+    assert.equal(result.breaks.find((candidate) => candidate.rule_id === "3A")?.quote, product);
+  }
+});
+
+test("3A solution qualification is independent of the primary section tag", () => {
+  const cases = [
+    { content: "A client joined our program and works with 12 clients.", solution: false },
+    { content: "Our framework maps each pain to a repair.", solution: true },
+    { content: "We use a three-step framework.", solution: true },
+  ];
+  for (const { content, solution } of cases) {
+    const { page, tagged } = detectPage(["You post. Nobody buys.", content]);
+    for (const stage of DECISION_SEQUENCE) {
+      const retagged = tagged.map((section, index) => index === 1 ? { ...section, stage } : section);
+      const candidates = findDecisionBreakCandidates(page, retagged, ["3A"]);
+      assert.equal(candidates.some((candidate) => candidate.rule_id === "3A"), solution, `${stage}: ${content}`);
+    }
+  }
+});
+
+test("3A does not mistake proof metrics, price, or call duration for the cost of staying the same", () => {
+  for (const content of [
+    "One founder grew from $0 to $24k in 90 days.",
+    "The program is $497.",
+    "Book a strategy call. The call is 30 minutes.",
+  ]) {
+    const result = detectPage(["You post. Nobody buys.", content, "Our system maps the workflow."]);
+    assert.ok(result.breaks.some((candidate) => candidate.rule_id === "3A"), content);
+  }
+});
+
+test("3A counts qualitative cost inside problem cards and rejects cost first appearing after the solution", () => {
+  const passing = detectPage([
+    "Hello.",
+    "You keep losing deals to less-qualified competitors.",
+    "Our system maps the workflow.",
+  ]);
+  assert.ok(!passing.breaks.some((candidate) => candidate.rule_id === "3A"));
+
+  const breaking = detectPage([
+    "You post. Nobody buys.",
+    "Our system maps the workflow.",
+    "Another month costs 12 hours.",
+    "You keep posting but nobody buys.",
+  ]);
+  assert.ok(breaking.breaks.some((candidate) => candidate.rule_id === "3A"));
+});
+
 const ruleFixtures: RuleFixture[] = [
   {
     id: "1A",
@@ -347,7 +1343,10 @@ const ruleFixtures: RuleFixture[] = [
   },
   {
     id: "3A",
-    breaking: [{ stage: "Mechanism", content: "Our tool automates your entire workflow." }],
+    breaking: [
+      { stage: "Recognition", content: "A clearer workflow." },
+      { stage: "Mechanism", content: "Our tool automates your entire workflow." },
+    ],
     passing: [
       { stage: "Pain", content: "You keep losing deals to less-qualified competitors." },
       { stage: "Mechanism", content: "Our system maps each deal to a clear next step." },

@@ -15,5 +15,8 @@
     "ts-node": "^10.9.2",
     "tsx": "^4.23.15",
     "typescript": "^5.8.3"
+  },
+  "dependencies": {
+    "wink-lexicon": "2.2.0"
   }
 }

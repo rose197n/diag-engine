@@ -55,6 +55,15 @@ const passingPage = makePage([
   "After booking, you will receive a confirmation and the free first call lasts 30 minutes.",
 ]);
 
+test("a later Recognition section cannot reintroduce 3A after a valid cost boundary", () => {
+  const inputPage = makePage([...passingPage.sections.map((section) => section.content), "You keep posting but nobody buys."]);
+  const output = runRecommendedSequenceEngine(inputPage, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  assert.ok(!output.breaks.some((candidate) => candidate.rule_id === "3A"));
+  assert.ok(!output.verification.violations_remaining.includes("3A"));
+  assert.ok(!output.changes.some((change) => change.rule_ids.includes("3A")));
+  assert.equal(output.status, "no_change");
+});
+
 const reportedUnrelatedLabels = [
   "Brad Goh / Trading Geek", "Versus Gravity", "16% → 42%", "Women's sales coach", "Shelley Young",
   "Creator", "Sam Zia", "ClientNicheBeforeAfter", "Calendar locked", "Continue", "Instagram handle",

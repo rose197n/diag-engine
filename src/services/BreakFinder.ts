@@ -3,6 +3,7 @@ import { RULE_IDS, RULE_REGISTRY, type RuleId } from "../config/rule-list.js";
 import type { PageDocument } from "../domain/page/PageDocument.js";
 import type { TaggedSection } from "./SectionTagger.js";
 import { recognitionEvidenceOffset } from "./RecognitionEvidence.js";
+import { containsRule3ASolutionIntroduction } from "./Rule3ASolutionEvidence.js";
 
 const ROOT_PLACEHOLDER = "Pending root resolution (deferred)";
 const FIX_PLACEHOLDER = "Sequence fix deferred to later phase.";
@@ -261,14 +262,28 @@ export function findDecisionBreakCandidates(
       return problemSections[0];
     }),
     makeRule("3A", "Cost", (input) => {
-      const solutionIndex = findFirstIndex(input, ["Mechanism", "Proof", "Result and price", "Ask"]);
+      const solutionIndex = input.findIndex((section, index) => index > 0 &&
+        containsRule3ASolutionIntroduction(`${section.heading ?? ""} ${section.content}`));
       if (solutionIndex === -1) return null;
-      const lastProblemIndex = input.reduce((last, section, index) =>
-        ["Recognition", "Pain", "Cost"].includes(section.stage) ? index : last, -1,
+      const recognitionSections = new Set(lines.filter((line) => recognitionForCheck(line) >= 0)
+        .map((line) => line.section.sectionIndex));
+      // Only problem evidence already read before this solution defines the
+      // window. Later Recognition, fallback R labels, and Cost itself cannot
+      // reset that boundary and erase an earlier valid cost line.
+      const lastProblemIndex = input.slice(0, solutionIndex).reduce((last, section, index) =>
+        recognitionSections.has(section.sectionIndex) ||
+        (["Recognition", "Pain"].includes(section.stage) && hasProblemCue(section.content)) ? index : last, -1,
       );
       const start = Math.max(0, lastProblemIndex);
       const beforeSolution = input.slice(start, solutionIndex);
-      const hasCost = beforeSolution.some((section) => section.stage === "Cost" || hasCostCue(section.content));
+      const hasCost = beforeSolution.some((section) => {
+        if (section.stage === "Cost") return true;
+        if (!hasCostCue(section.content)) return false;
+        if (!["Proof", "Result and price", "Ask"].includes(section.stage)) return true;
+        // A proof result, price, or call duration is not the visitor's cost of
+        // staying the same. Mixed material must actually name that loss.
+        return /\b(wasting|losing|missed (sales|revenue|clients|deals)|another month|another week|costs? you)\b/i.test(section.content);
+      });
       return !hasCost ? input[solutionIndex] : null;
     }),
     makeRule("3B", "Cost", (input) => {
