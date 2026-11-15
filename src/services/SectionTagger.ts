@@ -1,5 +1,6 @@
 import { DECISION_SEQUENCE, type DecisionStage } from "../domain/diagnosis/DecisionSequence.js";
 import type { PageDocument } from "../domain/page/PageDocument.js";
+import { visitorResourceCostContext } from "./VisitorResourceCost.js";
 
 export interface TaggedSection {
   sectionIndex: number;
@@ -8,6 +9,13 @@ export interface TaggedSection {
   stage: DecisionStage;
   confidence: "high" | "medium" | "low";
 }
+
+const AUDIENCE_METRIC = /\b(followers?|views?)\b/i;
+// Result context must be established independently of a bare number, amount,
+// or duration. Existing numeric Proof cues alone do not establish that context.
+const PROOF_RESULT_CONTEXT = /\b(client\s+(result|story|wins)|case\s+study|before\s+and\s+after|result\s+was|grew\s+from|went\s+from|increased\s+by|reached\s+\$|made\s+\$\d+)/i;
+const VISITOR_COST_CONTEXT = /\b(wasting|losing|missed\s+(sales|revenue|clients|deals)|time\s+cost|monthly\s+cost|revenue\s+lost|lost\s+\$|costs?\s+(you\b|\$|\d))/i;
+const QUANTIFIED_MINUTES = /\b\d+\s*minutes?\b/i;
 
 const STAGE_PATTERNS: Record<DecisionStage, Array<{ pattern: RegExp; weight: number }>> = {
   Recognition: [
@@ -59,10 +67,29 @@ const STAGE_PATTERNS: Record<DecisionStage, Array<{ pattern: RegExp; weight: num
   ],
 };
 
-function scoreStage(text: string, stage: DecisionStage): number {
-  const lower = text.toLowerCase();
+function scoreStage(text: string, stage: DecisionStage, costSource = text): number {
+  const resourceContext = stage === "Cost" || stage === "Proof"
+    ? visitorResourceCostContext(stage === "Cost" ? costSource : text) : undefined;
+  const lower = (stage === "Cost" ? resourceContext!.scoringText : text).toLowerCase();
+  const audienceResult = /\d/.test(lower) && AUDIENCE_METRIC.test(lower);
+  const measuredResult = resourceContext?.hasMeasuredOutcome || audienceResult || (/\d/.test(lower) && PROOF_RESULT_CONTEXT.test(lower));
+  // A result's amount or elapsed time is not the cost of staying the same.
+  // Keep loss/waste evidence in mixed sections eligible for the existing score.
+  if (stage === "Cost" && measuredResult && !VISITOR_COST_CONTEXT.test(lower) &&
+      !resourceContext?.hasVisitorResourceCost && !resourceContext?.hasVisitorLossCost) return 0;
+  // Scoring ranks qualifying Cost; currency, duration and lexical matches cannot
+  // establish eligibility independently of the validated visitor-Cost evidence.
+  if (stage === "Cost" && !resourceContext?.hasVisitorResourceCost && !resourceContext?.hasVisitorLossCost) return 0;
   const matches = STAGE_PATTERNS[stage];
-  return matches.reduce((total, item) => total + (item.pattern.test(lower) ? item.weight : 0), 0);
+  // Recognize isolated audience-result lines too, so their durations cannot
+  // fall back to Recognition and become a Cost boundary in later checks.
+  const resultScore = stage === "Proof" && (audienceResult || resourceContext?.hasMeasuredOutcome) ? 3 : 0;
+  // Minutes share the existing quantitative Cost weight only after Cost
+  // context is established. Call durations and other timing stay unchanged.
+  const minutesCost = stage === "Cost" && QUANTIFIED_MINUTES.test(lower) &&
+    (resourceContext?.hasVisitorResourceCost || resourceContext?.hasVisitorLossCost || VISITOR_COST_CONTEXT.test(lower));
+  return matches.reduce((total, item, index) =>
+    total + (item.pattern.test(lower) || (minutesCost && index === 0) ? item.weight : 0), resultScore);
 }
 
 export function classifySection(content: string, heading?: string): DecisionStage {
@@ -71,7 +98,8 @@ export function classifySection(content: string, heading?: string): DecisionStag
     return DECISION_SEQUENCE[0];
   }
 
-  const scores = DECISION_SEQUENCE.map((stage) => ({ stage, score: scoreStage(combined, stage) }));
+  const costSource = heading ? `${heading}\n${content}` : content;
+  const scores = DECISION_SEQUENCE.map((stage) => ({ stage, score: scoreStage(combined, stage, costSource) }));
   const winning = scores.reduce((current, candidate) =>
     candidate.score > current.score ? candidate : current,
   );
@@ -82,7 +110,8 @@ export function classifySection(content: string, heading?: string): DecisionStag
 export function tagPageDocument(pageDocument: PageDocument): TaggedSection[] {
   return pageDocument.sections.map((section) => {
     const stage = classifySection(section.content, section.heading);
-    const score = scoreStage(`${section.heading ?? ""} ${section.content}`.trim(), stage);
+    const costSource = section.heading ? `${section.heading}\n${section.content}` : section.content;
+    const score = scoreStage(`${section.heading ?? ""} ${section.content}`.trim(), stage, costSource);
     let confidence: TaggedSection["confidence"] = "medium";
 
     if (score >= 6) {

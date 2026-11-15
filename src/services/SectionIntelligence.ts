@@ -2,6 +2,7 @@ import type { PageDocument } from "../domain/page/PageDocument.js";
 import type { TaggedSection } from "./SectionTagger.js";
 import type { StageCode } from "../config/recommended-sequence.js";
 import { hasRecognitionEvidence } from "./RecognitionEvidence.js";
+import { visitorResourceCostContext } from "./VisitorResourceCost.js";
 
 export type SectionReadStatus = "read" | "not read";
 export type SectionElementType =
@@ -98,7 +99,6 @@ const PATH_PATTERN = /\b(starter|basic|standard|pro|premium|enterprise|tier|plan
 const SMALL_COUNT_PATTERN = /\b(?:only\s+|just\s+)?(?:[1-9]|1\d|2\d)\s+(?:members?|students?|clients?|customers?|users?|people|founders?)\b/i;
 const FORM_QUESTION_PATTERN = /\?\s*$|\b(what is your|what are you|what does|describe your|tell us about)\b/i;
 const PAIN_PATTERN = /\b(overthinking|procrastination|imposter syndrome|stuck|struggle|frustrat\w*|invisible|ignored|nobody buys|missed deals|pain)\b/i;
-const COST_PATTERN = /(?:[$€£]\s?\d+|\b\d+\s*(?:hours?|days?|weeks?|months?)\b|\b(wasting|losing|missed (?:sales|revenue|clients|deals)|another month|another week|costs? you|losing deals)\b)/i;
 const STEP_PATTERN = /\b(step\s*\d+|phase\s*\d+|first.{0,30}then|next.{0,30}finally)\b/i;
 const RESULT_PATTERN = /\b(from\s+\S+\s+to\s+\S+|grew\s+from|went\s+from|increased\s+by|reached\s+[$€£]?\d|\d+\s*%|\d+\s+(?:leads?|sales?|clients?|customers?|followers?|members?|students?|views?|revenue))\b/i;
 
@@ -160,12 +160,109 @@ function detectContainedElements(
   return elements;
 }
 
+interface CostMaterialSpan {
+  start: number;
+  end: number;
+  quote: string;
+}
+
+function validatedCostSpans(statement: string, sourcePrefix = "", headingContext = false): CostMaterialSpan[] {
+  const hasCost = (evidence: ReturnType<typeof visitorResourceCostContext>) =>
+    evidence.hasVisitorLossCost || evidence.hasVisitorResourceCost;
+  const context = visitorResourceCostContext(sourcePrefix + statement);
+  const validateWindow = (quote: string, before: string, mayUseHeading: boolean): string | null => {
+    const normalized = quote.replace(/^(?:and|but|or)\s+(?=(?:you|your)\b)/i, "");
+    const evidence = visitorResourceCostContext(normalized);
+    if (hasCost(evidence)) return evidence.scoringText;
+    // A source heading can supply the missing continuation cause. Require the
+    // candidate to contribute the positive evidence; an already qualifying
+    // parent/heading cannot promote unrelated content into Cost material.
+    if (!mayUseHeading || !before || hasCost(visitorResourceCostContext(before))) return null;
+    const bound = visitorResourceCostContext(before + normalized);
+    return hasCost(bound) && bound.scoringText.endsWith(normalized) ? normalized : null;
+  };
+  const lines = Array.from(statement.matchAll(/[^\r\n]+/g), (match) => ({
+    start: match.index! + match[0].length - match[0].trimStart().length,
+    end: match.index! + match[0].trimEnd().length,
+  })).filter((line) => line.end > line.start);
+  // Resolve source windows from the end. A formatting line without its own
+  // validated (or explicitly rejected) relationship stays attached to the
+  // preceding window, so trailing ownership/timing is not dropped. Independent
+  // Cost/loss/outcome relationships and existing non-Cost source-unit patterns
+  // provide boundaries without changing Cost eligibility.
+  const scopes: Array<{ first: number; last: number; scoringText: string }> = [];
+  let next = lines.length;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const text = statement.slice(lines[index].start, lines[next - 1].end);
+    const evidence = visitorResourceCostContext(text);
+    const unit = statement.slice(lines[index].start, lines[index].end);
+    // Reuse existing result/commitment recognition for standalone units. A
+    // quantity-led result fragment is nominal; a leading commitment predicate
+    // introduces its own instruction, rather than modifying the preceding Cost.
+    const resultUnit = /^\d/.test(unit) && RESULT_PATTERN.test(unit.replace(/(\d)[kmb]\b/gi, "$1"));
+    const commitmentUnit = COMMIT_PATTERN.exec(unit)?.index === 0;
+    // An existing authority element can also form an independent source unit:
+    // require it at the unit's head with its own following claim/complement,
+    // rather than treating an authority word inside a modifier as a boundary.
+    const authorityHead = ELEMENT_PATTERNS.authority.exec(unit);
+    const authorityUnit = authorityHead?.index === 0 && unit.slice(authorityHead[0].length).replace(/[.!?;]+$/, "").trim().length > 0;
+    if (evidence.hasVisitorLossCost || evidence.hasVisitorResourceCost || evidence.hasMeasuredOutcome ||
+        evidence.scoringText !== text || resultUnit || commitmentUnit || authorityUnit) {
+      scopes.unshift({ first: index, last: next, scoringText: evidence.scoringText });
+      next = index;
+    } else if (scopes.length) {
+      // An explicit source label can govern the following relationship. A
+      // changed helper result alone cannot turn a trailing modifier into a
+      // leading label or transfer it away from the preceding relationship.
+      const following = scopes[0];
+      const combined = statement.slice(lines[index].start, lines[following.last - 1].end);
+      const bound = visitorResourceCostContext(combined);
+      const prefix = statement.slice(lines[index].start, lines[following.first].start);
+      if (/:\s*$/.test(text) && bound.scoringText !== prefix + following.scoringText) {
+        following.first = index;
+        following.scoringText = bound.scoringText;
+        next = index;
+      }
+    }
+  }
+  const spans: CostMaterialSpan[] = [];
+  // Find the smallest independently validated source windows. This preserves
+  // each complete relationship, even when several share a newline statement,
+  // without depending on whether removing one disables every other Cost flag.
+  for (let width = 1; width <= lines.length; width += 1) {
+    for (let index = 0; index + width <= lines.length; index += 1) {
+      const start = lines[index].start;
+      const end = lines[index + width - 1].end;
+      if (spans.some((span) => span.start < end && start < span.end)) continue;
+      const quote = statement.slice(start, end);
+      if (width > 1 && ((!context.hasVisitorLossCost && !context.hasVisitorResourceCost) ||
+          !context.scoringText.includes(quote))) continue;
+      // A coordinating link is not part of the following explicit actor.
+      // Preserve it in the source quote; let the helper validate the full actor,
+      // including visitor/external possessives, rather than inferring ownership.
+      const before = sourcePrefix + statement.slice(0, start);
+      const mayUseHeading = headingContext && statement.slice(0, start).trim().length === 0;
+      if (validateWindow(quote, before, mayUseHeading) === null) continue;
+      // Validate through the complete source scope, including trailing
+      // modifiers, while preserving the minimal original quote for output.
+      const following = scopes.find((scope) => scope.first >= index + width);
+      const scopeEnd = following ? lines[following.first - 1].end : lines.at(-1)!.end;
+      const scopedQuote = statement.slice(start, scopeEnd);
+      const validatedText = validateWindow(scopedQuote, before, mayUseHeading);
+      if (validatedText === null) continue;
+      // The candidate's validated suffix must also survive its original leading
+      // context; a positive aggregate or another occurrence cannot qualify it.
+      const sourceEvidence = visitorResourceCostContext(sourcePrefix + statement.slice(0, scopeEnd));
+      if (sourceEvidence.scoringText.endsWith(validatedText)) spans.push({ start, end, quote });
+    }
+  }
+  return spans.sort((a, b) => a.start - b.start);
+}
+
 function materialType(section: TaggedSection, line: string): MaterialLineType | null {
   if (section.stage === "Proof" || section.stage === "Result and price") return "result";
-  if (section.stage === "Cost") return "cost";
   if (section.stage === "Mechanism") return STEP_PATTERN.test(line) || /\b(method|process|framework|step|phase)\b/i.test(line) ? "step" : null;
   if ((section.stage === "Recognition" || section.stage === "Pain") && PAIN_PATTERN.test(line)) return "pain";
-  if (COST_PATTERN.test(line)) return "cost";
   if (STEP_PATTERN.test(line)) return "step";
   if (RESULT_PATTERN.test(line)) return "result";
   return null;
@@ -173,18 +270,28 @@ function materialType(section: TaggedSection, line: string): MaterialLineType | 
 
 function detectMaterialLines(section: TaggedSection, sectionId: string, position: number): MaterialLine[] {
   const material: MaterialLine[] = [];
-  for (const line of splitLines(section.content)) {
-    const type = materialType(section, line);
-    if (type === null) continue;
+  const add = (type: MaterialLineType, quote: string) => {
     const lineIndex = material.length;
-    material.push({
-      id: `${sectionId}:${type}:${lineIndex}`,
-      type,
-      quote: line,
-      source_section_id: sectionId,
-      position,
-      line_index: lineIndex,
-    });
+    material.push({ id: `${sectionId}:${type}:${lineIndex}`, type, quote,
+      source_section_id: sectionId, position, line_index: lineIndex });
+  };
+  const addOtherMaterial = (text: string) => {
+    for (const line of splitLines(text)) {
+      const type = materialType(section, line);
+      if (type !== null) add(type, line);
+    }
+  };
+  const heading = section.heading ? `${section.heading}\n` : "";
+  for (const match of section.content.matchAll(/[^.!?;]+[.!?;]?/g)) {
+    const statement = match[0];
+    const sourcePrefix = heading + section.content.slice(0, match.index);
+    let cursor = 0;
+    for (const span of validatedCostSpans(statement, sourcePrefix, !!section.heading)) {
+      addOtherMaterial(statement.slice(cursor, span.start));
+      add("cost", span.quote);
+      cursor = span.end;
+    }
+    addOtherMaterial(statement.slice(cursor));
   }
   return material;
 }

@@ -205,11 +205,11 @@ test("3A still requires grounding without a mechanism heading, including get-pas
   assert.equal(containsRule3ASolutionIntroduction("Our system tracks leads."), true);
 });
 
-test("3A contextual qualification leaves the existing proof-duration Cost behavior unchanged", () => {
+test("3A contextual qualification is not blocked by a proof-result duration", () => {
   const result = block(offeredHeading, realDescription, "<p>followers in under 6 months</p>");
-  assert.equal(result.tagged[1].stage, "Cost");
+  assert.equal(result.tagged[1].stage, "Proof");
   assert.ok(result.evidence.has(3));
-  assert.deepEqual(result.breaks, [], "This separate Cost-classification issue is intentionally not corrected here");
+  assert.equal(result.breaks[0]?.rule_id, "3A");
 });
 
 function inlineBlock(content: string, before?: string) {

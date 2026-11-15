@@ -1283,6 +1283,127 @@ test("3A does not mistake proof metrics, price, or call duration for the cost of
   }
 });
 
+for (const proof of [
+  "Client result: Sam stopped wasting time.",
+  "Client result: Sam stopped losing deals.",
+]) {
+  test(`3A historical proof cannot establish visitor Cost: ${proof}`, () => {
+    const { page, tagged } = detectPage(["You post. Nobody buys.", proof, "Our platform filters messages."]);
+    assert.equal(tagged[1].stage, "Proof");
+    assert.ok(!buildSectionIntelligence(page, tagged).material_lines.some((line) => line.type === "cost"));
+    const candidates = findDecisionBreakCandidates(page, tagged, ["3A"]);
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0].quote, "Our platform filters messages.");
+  });
+}
+
+test("3A Cost fallback rejects external, resolved, negated and unresolved loss cues across non-Cost tags", () => {
+  for (const content of [
+    "Client result: Sam stopped wasting 12 hours a week and reached 7M views in 90 days.",
+    "Client result: Sam is losing deals.",
+    "You are not losing deals.",
+    "Sam wasting time.",
+  ]) {
+    const { page, tagged } = detectPage(["You post. Nobody buys.", content, "Our platform filters messages."]);
+    for (const stage of ["Recognition", "Mechanism", "Proof", "Result and price", "Ask"] as const) {
+      const retagged = tagged.map((section, index) => index === 1 ? { ...section, stage } : section);
+      assert.equal(findDecisionBreakCandidates(page, retagged, ["3A"]).length, 1, `${stage}: ${content}`);
+    }
+  }
+});
+
+test("3A Cost fallback preserves real visitor loss and resource Cost within mixed sections", () => {
+  for (const cost of [
+    "You are losing deals.",
+    "You are wasting time.",
+    "You spend 30 minutes on posts that get views but no clients.",
+  ]) {
+    const content = `Client result: Sam grew from $0 to $24k in 90 days. ${cost}`;
+    const { page, tagged } = detectPage(["You post. Nobody buys.", content, "Our platform filters messages."]);
+    assert.equal(tagged[1].stage, "Proof", "Real Cost must survive a stronger primary Proof classification");
+    for (const stage of ["Recognition", "Mechanism", "Proof", "Result and price", "Ask"] as const) {
+      const retagged = tagged.map((section, index) => index === 1 ? { ...section, stage } : section);
+      assert.deepEqual(findDecisionBreakCandidates(page, retagged, ["3A"]), [], `${stage}: ${cost}`);
+    }
+  }
+});
+
+for (const historical of [
+  "You wasted time previously.",
+  "You lost deals previously.",
+  "You lost deals last year.",
+  "Client result: You lost deals last year.",
+  "Client result: You wasted time previously.",
+  "Client result: You previously lost deals.",
+  "Client result: You formerly wasted time.",
+  "Client result: You were losing deals.",
+  "Client result: You were losing deals last month.",
+  "Client result: You were losing deals years ago.",
+  "Client result: You used to lose deals.",
+  "Client result: You stopped wasting time.",
+  "Client result: You stopped losing deals.",
+  "Client result: You are no longer wasting time.",
+  "Client result: You are no longer losing deals.",
+  "Client result: You saved time.",
+  "Client result: You recovered time lost previously.",
+  "Client result: Sam lost deals last year.",
+  "Client result: Our customer was losing deals last year.",
+  "Client result: Your friend's company lost deals previously.",
+]) {
+  test(`3A fallback does not promote historical visitor loss into current Cost: ${historical}`, () => {
+    const { page, tagged } = detectPage(["You post. Nobody buys.", historical, "Our platform filters messages."]);
+    assert.notEqual(tagged[1].stage, "Cost", "Exercise the fallback rather than upstream Cost classification");
+    assert.equal(findDecisionBreakCandidates(page, tagged, ["3A"]).length, 1);
+  });
+}
+
+for (const current of [
+  "You are losing deals every month.",
+  "You are wasting 12 hours every month on content that gets views but no clients.",
+  "You lose deals every month.",
+  "Your team is losing deals every month.",
+]) {
+  test(`3A fallback preserves current visitor loss regardless of primary tag: ${current}`, () => {
+    const { page, tagged } = detectPage(["You post. Nobody buys.", current, "Our platform filters messages."]);
+    for (const stage of ["Recognition", "Mechanism", "Proof", "Result and price", "Ask"] as const) {
+      const retagged = tagged.map((section, index) => index === 1 ? { ...section, stage } : section);
+      assert.deepEqual(findDecisionBreakCandidates(page, retagged, ["3A"]), [], stage);
+    }
+  });
+}
+
+for (const [content, hasCurrentCost] of [
+  ["Client result: Sam reached 7M views. You lost deals last year.", false],
+  ["Client result: Sam saved time, but you were losing deals last year.", false],
+  ["Client result: You lost deals last year. You are losing deals every month.", true],
+  ["Client result: You lost deals last year, but you are losing deals every month.", true],
+  ["Client result: You lost deals last year\nYou are losing deals every month.", true],
+  ["Client result: Sam saved time and you are losing deals.", true],
+  ["Client result: You stopped wasting time. Your team is losing deals.", true],
+] as const) {
+  test(`3A fallback resolves historical and current loss within mixed proof independently: ${content}`, () => {
+    const { page, tagged } = detectPage(["You post. Nobody buys.", content, "Our platform filters messages."]);
+    // Isolate the fallback; upstream Cost tags remain authoritative and are
+    // deliberately outside this correction.
+    const proof = tagged.map((section, index) => index === 1 ? { ...section, stage: "Proof" as const } : section);
+    assert.equal(findDecisionBreakCandidates(page, proof, ["3A"]).length, hasCurrentCost ? 0 : 1);
+  });
+}
+
+test("3A fallback honors corrected upstream eligibility for resolved and historical loss", () => {
+  for (const content of [
+    "You have stopped wasting time.",
+    "You have stopped losing deals.",
+    "Your team has stopped losing deals.",
+    "You wasted 12 hours last year.",
+    "You were losing deals last year.",
+  ]) {
+    const { page, tagged } = detectPage(["You post. Nobody buys.", content, "Our platform filters messages."]);
+    assert.notEqual(tagged[1].stage, "Cost", content);
+    assert.equal(findDecisionBreakCandidates(page, tagged, ["3A"]).length, 1, content);
+  }
+});
+
 test("3A counts qualitative cost inside problem cards and rejects cost first appearing after the solution", () => {
   const passing = detectPage([
     "Hello.",

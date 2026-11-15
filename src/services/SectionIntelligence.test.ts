@@ -3,11 +3,298 @@ import test from "node:test";
 
 import type { PageDocument } from "../domain/page/PageDocument.js";
 import { tagPageDocument, type TaggedSection } from "./SectionTagger.js";
+import { visitorResourceCostContext } from "./VisitorResourceCost.js";
+import { findDecisionBreakCandidates } from "./BreakFinder.js";
+import { DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION, runRecommendedSequenceEngine } from "./RecommendedSequenceEngine.js";
 import {
   assertValidSectionIntelligenceResult,
   buildSectionIntelligence,
   validateSectionIntelligenceResult,
 } from "./SectionIntelligence.js";
+
+function costMaterialPage(content: string): PageDocument {
+  const contents = ["You post. Nobody buys.", content, "Our platform filters messages."];
+  const text = contents.join("\n\n");
+  return {
+    title: "Cost material eligibility", text, coverage: "full", errors: [], wordCount: text.split(/\s+/).length,
+    sections: contents.map((content, index) => ({ index: index + 1, content })),
+  };
+}
+
+for (const [heading, content, qualifies] of [
+  ["Client result", "Another month costs $500.", false],
+  ["Subscription price", "Another month costs $500.", false],
+  ["Our client reports", "Another month costs 12 hours.", false],
+  ["Another month", "costs you $500.", true],
+] as const) {
+  test(`Cost material uses the original heading context: ${heading} / ${content}`, () => {
+    const page = costMaterialPage(content);
+    page.sections[1].heading = heading;
+    const evidence = visitorResourceCostContext(`${heading}\n${content}`);
+    assert.equal(evidence.hasVisitorLossCost || evidence.hasVisitorResourceCost, qualifies);
+    const tagged = tagPageDocument(page);
+    assert.equal(tagged[1].stage === "Cost", qualifies);
+    const intelligence = buildSectionIntelligence(page, tagged);
+    assert.deepEqual(intelligence.material_lines.filter((line) => line.type === "cost").map((line) => line.quote),
+      qualifies ? [content] : []);
+    assert.deepEqual(validateSectionIntelligenceResult(intelligence), []);
+  });
+}
+
+test("heading context cannot promote unrelated content or reapply across independent statements", () => {
+  const unrelated = costMaterialPage("Apply for a call.");
+  unrelated.sections[1].heading = "Another month costs 12 hours.";
+  assert.ok(!buildSectionIntelligence(unrelated, tagPageDocument(unrelated)).material_lines.some((line) => line.type === "cost"));
+  const independent = costMaterialPage("Sam reached 7M views. You are losing deals every month.");
+  independent.sections[1].heading = "Client result";
+  assert.deepEqual(buildSectionIntelligence(independent, tagPageDocument(independent)).material_lines.filter((line) => line.type === "cost")
+    .map((line) => line.quote), ["You are losing deals every month."]);
+});
+
+for (const content of [
+  "Client result:\nAnother month costs $500.",
+  "Our client reports:\nAnother month costs 12 hours.",
+  "Subscription price:\nAnother month costs $500.",
+  "Client result:\r\n\r\n  Another month costs $500.",
+  "Subscription price:\r\n\r\n  Another month costs 12 hours.",
+]) {
+  test(`Cost material keeps authoritative source attribution when extracting a child: ${content}`, () => {
+    const page = costMaterialPage(content);
+    [page.sections[1].content, page.sections[2].content] = [page.sections[2].content, page.sections[1].content];
+    page.text = page.sections.map((section) => section.content).join("\n\n");
+    const tagged = tagPageDocument(page);
+    assert.ok(!buildSectionIntelligence(page, tagged).material_lines.some((line) => line.type === "cost"));
+    assert.equal(findDecisionBreakCandidates(page, tagged, ["3A"]).length, 1);
+    const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+    assert.ok(!output.changes.some((change) => change.rule_ids.includes("3A") &&
+      (change.op === "EXTRACT" || change.op === "MOVE")));
+    assert.ok(output.collect.some((item) => item.rule_id === "3A" && item.item === "cost_line"));
+    assert.equal(output.verification.findings.find((finding) => finding.rule_id === "3A")?.outcome, "still_present");
+  });
+}
+
+for (const cost of ["Another month costs $500.", "Another month costs 12 hours."]) {
+  test(`standalone delay Cost retains its source quote: ${cost}`, () => {
+    const page = costMaterialPage(cost);
+    const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+    assert.deepEqual(intelligence.material_lines.filter((line) => line.type === "cost").map((line) => line.quote), [cost]);
+  });
+}
+
+for (const content of [
+  "Another month costs $500\nfor our client.",
+  "Another month costs 12 hours\nfor another company.",
+  "Another month costs you $500\nlast year.",
+]) {
+  test(`Cost source scope retains a trailing ownership or historical modifier: ${content}`, () => {
+    const page = costMaterialPage(content);
+    [page.sections[1].content, page.sections[2].content] = [page.sections[2].content, page.sections[1].content];
+    page.text = page.sections.map((section) => section.content).join("\n\n");
+    const tagged = tagPageDocument(page);
+    assert.ok(!buildSectionIntelligence(page, tagged).material_lines.some((line) => line.type === "cost"));
+    const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+    assert.ok(!output.changes.some((change) => change.rule_ids.includes("3A") && change.op === "EXTRACT"));
+    assert.ok(output.changes.some((change) => change.rule_ids.includes("3A") && change.op === "INSERT"));
+    assert.ok(output.collect.some((item) => item.rule_id === "3A" && item.item === "cost_line"));
+    assert.equal(output.verification.findings.find((finding) => finding.rule_id === "3A")?.outcome, "still_present");
+  });
+}
+
+test("source binding distinguishes repeated Cost quotes under different attribution", () => {
+  const cost = "Another month costs $500";
+  const page = costMaterialPage(`${cost}\nSubscription price:\n${cost}.`);
+  const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+  assert.deepEqual(intelligence.material_lines.filter((line) => line.type === "cost").map((line) => line.quote), [cost]);
+});
+
+test("source binding preserves genuine loss alongside a rejected amount-only expenditure", () => {
+  const cost = "You spend $500 and are wasting 12 hours every month.";
+  const page = costMaterialPage(cost);
+  const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+  assert.deepEqual(intelligence.material_lines.filter((line) => line.type === "cost").map((line) => line.quote), [cost]);
+});
+
+test("independent proof and commitment source units do not erase preceding genuine Cost", () => {
+  for (const following of ["7M views.", "Apply for a call."]) {
+    const cost = "Another month costs $500";
+    const page = costMaterialPage(`${cost}\n${following}`);
+    [page.sections[1].content, page.sections[2].content] = [page.sections[2].content, page.sections[1].content];
+    page.text = page.sections.map((section) => section.content).join("\n\n");
+    const tagged = tagPageDocument(page);
+    assert.deepEqual(buildSectionIntelligence(page, tagged).material_lines.filter((line) => line.type === "cost")
+      .map((line) => line.quote), [cost]);
+    const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+    assert.equal(output.verification.findings.find((finding) => finding.rule_id === "3A")?.outcome, "resolved");
+    assert.ok(!output.collect.some((item) => item.rule_id === "3A" && item.item === "cost_line"));
+  }
+});
+
+test("an independent authority claim does not erase preceding genuine Cost", () => {
+  const cost = "Another month costs $500";
+  const page = costMaterialPage(`${cost}\nTrusted by 12 founders.`);
+  [page.sections[1].content, page.sections[2].content] = [page.sections[2].content, page.sections[1].content];
+  page.text = page.sections.map((section) => section.content).join("\n\n");
+  const tagged = tagPageDocument(page);
+  assert.deepEqual(buildSectionIntelligence(page, tagged).material_lines.filter((line) => line.type === "cost")
+    .map((line) => line.quote), [cost]);
+  const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  assert.equal(output.verification.findings.find((finding) => finding.rule_id === "3A")?.outcome, "resolved");
+  assert.ok(!output.collect.some((item) => item.rule_id === "3A" && item.item === "cost_line"));
+});
+
+test("a trailing historical modifier stays with its Cost rather than the following current loss", () => {
+  const current = "You miss sales every month.";
+  const page = costMaterialPage(`Another month costs you $500\nlast year\n${current}`);
+  const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+  assert.deepEqual(intelligence.material_lines.filter((line) => line.type === "cost").map((line) => line.quote), [current]);
+});
+
+for (const content of [
+  "Another month costs our client $500.",
+  "Another month costs another company $500.",
+  "Another month costs your client's team $500.",
+  "It cost you $500 last year.",
+  "It no longer costs you $500 every month.",
+  "It used to cost you $500 every month.",
+  "Another month costs.",
+  "Client result: Sam stopped wasting time. Another month cost him $500 last year.",
+]) {
+  test(`unvalidated continuing-Cost wording cannot become material or resolve 3A: ${content}`, () => {
+    const page = costMaterialPage(content);
+    // Put the invalid material after the solution so upstream Cost tags cannot
+    // hide the material-generation defect by suppressing initial 3A detection.
+    [page.sections[1].content, page.sections[2].content] = [page.sections[2].content, page.sections[1].content];
+    page.text = page.sections.map((section) => section.content).join("\n\n");
+    const tagged = tagPageDocument(page);
+    assert.ok(!buildSectionIntelligence(page, tagged).material_lines.some((line) => line.type === "cost"));
+    assert.equal(findDecisionBreakCandidates(page, tagged, ["3A"]).length, 1);
+    const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+    assert.ok(!output.changes.some((change) => change.rule_ids.includes("3A") &&
+      (change.op === "EXTRACT" || change.op === "MOVE")));
+    // Existing upstream C tags can harden INSERT to BRIEF. The supplied
+    // historical-proof regression has no C tag and must retain INSERT.
+    if (tagged[2].stage !== "Cost") {
+      assert.ok(output.changes.some((change) => change.rule_ids.includes("3A") && change.op === "INSERT"));
+    }
+    assert.ok(output.collect.some((item) => item.rule_id === "3A" && item.item === "cost_line"));
+    assert.equal(output.verification.findings.find((finding) => finding.rule_id === "3A")?.outcome, "still_present");
+  });
+}
+
+for (const link of ["and you allocate", "You allocate", "Your team allocates"]) {
+  test(`independent newline-spanning expenditure frames retain their own validated material: ${link}`, () => {
+    const first = "You spend\n12 hours every month on posts that get views without clients";
+    const second = `${link}\n8 hours every month to clips that get views without leads.`;
+    const page = costMaterialPage(`${first}\n${second}`);
+    const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+    const costs = intelligence.material_lines.filter((line) => line.type === "cost");
+    assert.deepEqual(costs.map((line) => line.quote), [first, second]);
+    assert.deepEqual(validateSectionIntelligenceResult(intelligence), []);
+  });
+}
+
+test("validated current Cost still follows the legitimate downstream MOVE and resolution path", () => {
+  const page = costMaterialPage("Your team spends 12 hours every month on posts that get views without clients.");
+  [page.sections[1].content, page.sections[2].content] = [page.sections[2].content, page.sections[1].content];
+  page.text = page.sections.map((section) => section.content).join("\n\n");
+  const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  assert.ok(output.changes.some((change) => change.rule_ids.includes("3A") && change.op === "MOVE" && change.applied));
+  assert.equal(output.verification.findings.find((finding) => finding.rule_id === "3A")?.outcome, "resolved");
+  assert.ok(!output.collect.some((item) => item.rule_id === "3A"));
+});
+
+for (const content of [
+  "You have stopped wasting time.",
+  "You have stopped losing deals.",
+  "Your team has stopped losing deals.",
+  "You wasted 12 hours last year.",
+  "You were losing deals last year.",
+]) {
+  test(`ineligible Cost material cannot be extracted or falsely resolve 3A: ${content}`, () => {
+    const page = costMaterialPage(content);
+    const tagged = tagPageDocument(page);
+    const intelligence = buildSectionIntelligence(page, tagged);
+    assert.equal(intelligence.material_lines.filter((line) => line.type === "cost").length, 0);
+    assert.equal(findDecisionBreakCandidates(page, tagged, ["3A"]).length, 1);
+    const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+    assert.ok(output.breaks.some((candidate) => candidate.rule_id === "3A" && candidate.status === "confirmed"));
+    assert.ok(!output.changes.some((change) => change.op === "EXTRACT" && change.rule_ids.includes("3A")));
+    assert.ok(output.changes.some((change) => change.op === "INSERT" && change.rule_ids.includes("3A")));
+    assert.ok(output.collect.some((item) => item.rule_id === "3A" && item.item === "cost_line"));
+    assert.equal(output.verification.findings.find((finding) => finding.rule_id === "3A")?.outcome, "still_present");
+  });
+}
+
+for (const content of [
+  "Our client is losing deals every month.",
+  "Your client's team is wasting 12 hours every month.",
+  "You are no longer losing deals.",
+  "You have ceased wasting 12 hours every month.",
+  "You lost deals previously.",
+  "You spend $500.",
+  "12 hours",
+  "$500",
+  "197K to 700K followers in under 6 months",
+]) {
+  test(`Cost material requires more than external, historical, resolved or numeric cues: ${content}`, () => {
+    const page = costMaterialPage(content);
+    const tagged = tagPageDocument(page);
+    assert.ok(!buildSectionIntelligence(page, tagged).material_lines.some((line) => line.type === "cost"));
+    const costTagged = tagged.map((section, index) => index === 1 ? { ...section, stage: "Cost" as const } : section);
+    assert.ok(!buildSectionIntelligence(page, costTagged).material_lines.some((line) => line.type === "cost"),
+      "A section-level Cost label cannot independently qualify its material");
+  });
+}
+
+for (const content of [
+  "You are losing deals every month.",
+  "You are wasting 12 hours every month on content that gets views but no clients.",
+  "You have not stopped losing deals.",
+  "Losing deals to less qualified competitors.",
+  "Your team spends 12 hours every month on posts that get views but no clients.",
+  "You devote 8 hours each week to clips that get views but no sales.",
+  "Your team allocates $500 every month to ads that get views without leads.",
+  "You spend 30 minutes on posts that get views but no clients.",
+  "Another month costs 12 hours and $2,000.",
+  "Another week without clients: $12k gone.",
+  "Staying the same costs you $2,000 every month.",
+  "You spend 12 hours every month\ncreating posts that get views but no clients.",
+  "You spend\n12 hours every month creating posts that get views but no clients.",
+]) {
+  test(`current visitor Cost remains available as material: ${content}`, () => {
+    const page = costMaterialPage(content);
+    const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+    assert.ok(intelligence.material_lines.some((line) => line.source_section_id === "section-2" && line.type === "cost"));
+    assert.deepEqual(validateSectionIntelligenceResult(intelligence), []);
+  });
+}
+
+for (const cost of [
+  "You are losing deals every month.",
+  "You spend 12 hours every month on posts that get views but no clients.",
+  "Staying the same costs you $2,000 every month.",
+]) {
+  test(`mixed Proof preserves genuine Cost material and excludes resolved neighbouring lines: ${cost}`, () => {
+    const proof = "Client result: One founder grew from $0 to $24k in 90 days and reached 7M views.";
+    const historical = "You have stopped wasting time.";
+    const page = costMaterialPage(`${proof}\n${cost}\n${historical}`);
+    const tagged = tagPageDocument(page);
+    assert.equal(tagged[1].stage, "Proof");
+    const intelligence = buildSectionIntelligence(page, tagged);
+    assert.deepEqual(intelligence.material_lines.filter((line) => line.type === "cost").map((line) => line.quote), [cost]);
+    assert.ok(intelligence.material_lines.some((line) => line.type === "result" && line.quote === proof));
+    assert.deepEqual(validateSectionIntelligenceResult(intelligence), []);
+  });
+}
+
+test("resource context cannot lend Cost to unrelated proof or resolved loss across newlines", () => {
+  const cost = "You spend 12 hours every month on posts that get views but no clients";
+  const proof = "Sam reached 7M views in 90 days";
+  const resolved = "You have stopped wasting time";
+  const page = costMaterialPage(`${cost}\n${proof}\n${resolved}`);
+  const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+  assert.deepEqual(intelligence.material_lines.filter((line) => line.type === "cost").map((line) => line.quote), [cost]);
+});
 
 function fixture() {
   const page: PageDocument = {

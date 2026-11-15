@@ -14,6 +14,12 @@ test("classifySection maps a cost section to the Cost stage", () => {
   assert.equal(stage, "Cost");
 });
 
+test("Cost eligibility retains heading/source boundaries and authoritative attribution", () => {
+  assert.equal(classifySection("Another month costs 12 hours.", "Cost"), "Cost");
+  assert.equal(classifySection("costs you $500.", "Another month"), "Cost");
+  assert.notEqual(classifySection("Another month costs 12 hours.", "Our client reports"), "Cost");
+});
+
 test("tagPageDocument tags each section with one DIAG stage in order", () => {
   const page: PageDocument = {
     title: "Decision Flow Demo",

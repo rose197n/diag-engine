@@ -4,6 +4,7 @@ import type { PageDocument } from "../domain/page/PageDocument.js";
 import type { TaggedSection } from "./SectionTagger.js";
 import { recognitionEvidenceOffset } from "./RecognitionEvidence.js";
 import { rule3ASolutionSectionIndexes } from "./Rule3ASolutionEvidence.js";
+import { visitorResourceCostContext } from "./VisitorResourceCost.js";
 
 const ROOT_PLACEHOLDER = "Pending root resolution (deferred)";
 const FIX_PLACEHOLDER = "Sequence fix deferred to later phase.";
@@ -52,6 +53,23 @@ function hasCostCue(text: string): boolean {
 const COST_CUE = /\$\s?\d|\b\d+\s*(hours?|days?|weeks?|months?)\b|\b(wasting|losing|missed (sales|revenue|clients|deals)|another month|another week|costs? you|losing deals)\b/i;
 const POSITIONING_CUE = /\b(founder story|my story|our story|about the founder|differentiat\w*|different from|unlike|instead of|rather than|compared with|compared to|versus|vs\.?|positioning|alternatives?|why we|why i started)\b/i;
 const COMMIT_CUE = /\b(book|schedule|apply|buy|purchase|start|join|enroll|register|checkout|reserve|claim|sign\s*up|submit|log\s*in|login|create (?:an? )?account|get started)\b/i;
+
+function hasCurrentRule3ALossCost(text: string): boolean {
+  // Validate loss in its own clause: historical proof must neither supply
+  // current Cost nor erase a separate, explicitly visitor-controlled loss.
+  const clauses = text.split(/[.!?;]+|(?:,\s*)?\b(?:and|but|while|whereas)\s+(?=(?:you|your)\b)|[\r\n]+(?=\s*(?:you|your)\b)/i);
+  return clauses.some((clause) => {
+    const evidence = visitorResourceCostContext(clause);
+    if (!evidence.hasVisitorLossCost) return false;
+    const lossText = evidence.scoringText;
+    const predicate = lossText.match(/\b(?:wast(?:e|es|ed|ing)|los(?:e|es|ing|t)|miss(?:es|ed|ing)?)\b/i)?.[0];
+    if (!predicate || /^(?:wasted|lost|missed)$/i.test(predicate)) return false;
+    // The shared classifier's loss flag does not establish tense. Past-time
+    // references and past auxiliary chains cannot establish current loss here.
+    if (/\b(?:previously|formerly|historically|earlier|in\s+the\s+past|back\s+then|used\s+to|(?:last|previous|past)\s+(?:night|day|week|month|quarter|year|decade)s?(?!['’])|(?:minutes?|hours?|days?|weeks?|months?|years?)\s+ago)\b/i.test(lossText)) return false;
+    return !/\b(?:was|were|had)\s+(?:\p{L}+\s+){0,3}(?:wasting|losing|missing)\b/iu.test(lossText);
+  });
+}
 
 interface ReadingLine {
   section: TaggedSection;
@@ -279,11 +297,16 @@ export function findDecisionBreakCandidates(
       const beforeSolution = input.slice(start, solutionIndex);
       const hasCost = beforeSolution.some((section) => {
         if (section.stage === "Cost") return true;
-        if (!hasCostCue(section.content)) return false;
-        if (!["Proof", "Result and price", "Ask"].includes(section.stage)) return true;
+        const evidence = visitorResourceCostContext(section.content);
+        if (evidence.hasVisitorResourceCost || hasCurrentRule3ALossCost(evidence.scoringText)) return true;
+        const costText = evidence.scoringText;
+        if (!hasCostCue(costText)) return false;
+        // Loss words require resolved visitor ownership and current polarity;
+        // a raw match cannot restore evidence rejected or left unresolved.
+        if (!["Proof", "Result and price", "Ask"].includes(section.stage)) return !/\b(wasting|losing)\b/i.test(costText);
         // A proof result, price, or call duration is not the visitor's cost of
         // staying the same. Mixed material must actually name that loss.
-        return /\b(wasting|losing|missed (sales|revenue|clients|deals)|another month|another week|costs? you)\b/i.test(section.content);
+        return /\b(missed (sales|revenue|clients|deals)|another month|another week|costs? you)\b/i.test(costText);
       });
       return !hasCost ? input[solutionIndex] : null;
     }),
