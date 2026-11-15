@@ -21,6 +21,79 @@ function costMaterialPage(content: string): PageDocument {
   };
 }
 
+function proofMaterial(content: string) {
+  const page: PageDocument = {
+    title: "Proof material segmentation", text: content,
+    sections: [{ index: 1, content: "Welcome." }, { index: 2, content }],
+    coverage: "full", wordCount: content.split(/\s+/).length, errors: [],
+  };
+  // Isolate material segmentation from primary-stage scoring.
+  const tagged: TaggedSection[] = [
+    { sectionIndex: 1, content: "Welcome.", stage: "Recognition", confidence: "low" },
+    { sectionIndex: 2, content, stage: "Proof", confidence: "high" },
+  ];
+  const intelligence = buildSectionIntelligence(page, tagged);
+  assert.deepEqual(validateSectionIntelligenceResult(intelligence), []);
+  return intelligence.material_lines.filter((line) => line.source_section_id === "section-2");
+}
+
+test("Proof material preserves the complete decimal-abbreviated Brad Goh result", () => {
+  const quote = "Brad Goh — 0 → 3.7M views from a clipping network I built";
+  assert.deepEqual(proofMaterial(quote), [
+    { id: "section-2:result:0", type: "result", quote, source_section_id: "section-2", position: 2, line_index: 0 },
+  ]);
+});
+
+test("Proof material preserves a decimal percentage within its source quote", () => {
+  const quote = "16 → 42.5% of reels cleared 3K views";
+  assert.deepEqual(proofMaterial(quote).map((line) => line.quote), [quote]);
+});
+
+test("Proof material preserves a decimal abbreviated revenue value and its final period", () => {
+  const quote = "Revenue increased to 1.25M.";
+  assert.deepEqual(proofMaterial(quote).map((line) => line.quote), [quote]);
+});
+
+test("integer abbreviated Proof material remains unchanged", () => {
+  const quote = "3M views";
+  assert.deepEqual(proofMaterial(quote).map((line) => line.quote), [quote]);
+});
+
+test("material decimal boundaries are independent of numeric scale or suffix", () => {
+  for (const token of ["3.7M", "2.5K", "1.25M", "0.5%"]) {
+    const quote = `Result: ${token}`;
+    assert.deepEqual(proofMaterial(quote).map((line) => line.quote), [quote], token);
+  }
+});
+
+test("a sentence-ending period still splits after a decimal value", () => {
+  for (const value of ["1.25M", "1.25"]) {
+    const first = `Revenue increased to ${value}.`;
+    const second = "Views reached 3M.";
+    const lines = proofMaterial(`${first} ${second}`);
+    assert.deepEqual(lines.map((line) => line.quote), [first, second]);
+    assert.deepEqual(lines.map((line) => [line.id, line.line_index, line.position]), [
+      ["section-2:result:0", 0, 2], ["section-2:result:1", 1, 2],
+    ]);
+  }
+});
+
+test("ordinary sentence and formatting boundaries retain their material segmentation", () => {
+  const quotes = ["Results improved.", "Revenue grew!", "Leads increased?", "More sales;", "Better retention."];
+  assert.deepEqual(proofMaterial(quotes.join("\n")).map((line) => line.quote), quotes);
+});
+
+test("decimal proof before genuine Cost preserves source quotes and Cost association", () => {
+  const result = "Sam reached 3.7M views.";
+  const cost = "You are losing deals every month.";
+  const page = costMaterialPage(`${result}\n${cost}`);
+  const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+  const lines = intelligence.material_lines.filter((line) => line.source_section_id === "section-2");
+  assert.deepEqual(lines.map((line) => [line.type, line.quote]), [["result", result], ["cost", cost]]);
+  assert.deepEqual(lines.map((line) => [line.position, line.line_index]), [[2, 0], [2, 1]]);
+  assert.deepEqual(validateSectionIntelligenceResult(intelligence), []);
+});
+
 for (const [heading, content, qualifies] of [
   ["Client result", "Another month costs $500.", false],
   ["Subscription price", "Another month costs $500.", false],

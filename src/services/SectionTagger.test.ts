@@ -3,6 +3,7 @@ import test from "node:test";
 
 import type { PageDocument } from "../domain/page/PageDocument.js";
 import { classifySection, tagPageDocument } from "./SectionTagger.js";
+import { buildSectionIntelligence } from "./SectionIntelligence.js";
 
 test("classifySection maps a clear recognition section to the Recognition stage", () => {
   const stage = classifySection("You post. You get views. Nobody buys.");
@@ -12,6 +13,51 @@ test("classifySection maps a clear recognition section to the Recognition stage"
 test("classifySection maps a cost section to the Cost stage", () => {
   const stage = classifySection("Another month of this costs 12 hours a week and $2,000 in missed sales.");
   assert.equal(stage, "Cost");
+});
+
+test("Calisthenics does not supply a Mechanism sequencing cue", () => {
+  assert.notEqual(classifySection("Calisthenics"), "Mechanism");
+});
+
+test("authority copy containing Calisthenics does not supply an M stage", () => {
+  const content = "TRUSTED BY\nVersus Gravity Calisthenics coaches\nBrad Goh / Trading educator";
+  const page: PageDocument = {
+    title: "Authority boundary regression",
+    text: content,
+    coverage: "full",
+    wordCount: content.split(/\s+/).length,
+    errors: [],
+    sections: [
+      { index: 1, content: "Hello." },
+      { index: 2, content: "Welcome." },
+      { index: 3, content },
+    ],
+  };
+  const tagged = tagPageDocument(page);
+  const intelligence = buildSectionIntelligence(page, tagged);
+
+  assert.notEqual(tagged[2].stage, "Mechanism");
+  assert.ok(!intelligence.sections[2].stage_tags.includes("M"));
+  assert.ok(!intelligence.sections[2].elements_inside.some((element) => element.type === "mechanism"));
+});
+
+test("sequencing cues embedded in ordinary words do not supply Mechanism", () => {
+  for (const content of ["Firsthand observations.", "Nextdoor.", "Thenceforth."]) {
+    assert.notEqual(classifySection(content), "Mechanism", content);
+  }
+});
+
+test("standalone sequencing cues retain their existing Mechanism classification", () => {
+  for (const cue of ["First", "Next", "Then", "Finally", "Step 1", "Step 2", "Phase 1", "Phase 2"]) {
+    assert.equal(classifySection(`${cue}, we group the records.`), "Mechanism", cue);
+  }
+});
+
+test("an existing method and framework description remains Mechanism", () => {
+  assert.equal(
+    classifySection("The method is a 3-step framework that maps the problem to the fix and ends with the result."),
+    "Mechanism",
+  );
 });
 
 test("Cost eligibility retains heading/source boundaries and authoritative attribution", () => {

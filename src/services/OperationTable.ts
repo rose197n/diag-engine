@@ -297,15 +297,11 @@ function plannedAnchor(name: AnchorName, input: SectionIntelligenceResult, resul
     const planned = plannedCBlock(result.operations);
     if (planned) return planned;
     if (breaks.some((item) => item.status === "confirmed" && (item.rule_id === "3A" || item.rule_id === "3B"))) {
-      const costs = sortedMaterial(input.material_lines, "cost");
-      const selectedRule = costSelector(input);
-      if (costs[0]) {
-        const source = input.sections.find((section) => section.id === costs[0].source_section_id);
-        if (selectedRule === "3A" && source && isDedicatedCostSection(source)) return { name, section_id: source.id };
-        return { name, section_id: `block:${selectedRule}:cost:${costs[0].id}` };
-      }
-      const causedFourA = breaks.some((item) => item.rule_id === "4A" && item.root_or_caused_by.startsWith("Caused by 3A"));
-      return { name, section_id: causedFourA ? "block:3A:cost-consequence" : "block:3A:cost" };
+      // Use the real creator's prerequisites without changing the current plan.
+      // A confirmed break alone does not establish a producible Cost block.
+      const preview = structuredClone(result);
+      addCostRule(preview, costSelector(input), input, runRecommendedSequenceStateMachine(input), breaks);
+      return plannedCBlock(preview.operations) ?? null;
     }
     return null;
   }
@@ -382,7 +378,14 @@ function addCostRule(
 ): void {
   const costs = sortedMaterial(input.material_lines, "cost");
   const line = costs[0];
-  const lastR = namedAnchor(input.sections, "LAST_R") ?? plannedRBlock(result.operations);
+  const solutionBreak = ruleId === "3A" ? breaks.find((candidate) => candidate.rule_id === "3A" && candidate.status === "confirmed") : undefined;
+  const solutionAnchor = ruleId === "3A" ? namedAnchor(input.sections, "FIRST_SOLUTION") : null;
+  const solution = (solutionBreak ? locationFromBreak(solutionBreak, input.sections) : undefined) ??
+    input.sections.find((section) => section.id === solutionAnchor?.section_id);
+  // Keep the existing after-LAST_R contract within 3A's pre-solution window.
+  // Recognition in the solution or later Cost cannot anchor its own repair.
+  const anchorSections = solution ? input.sections.filter((section) => section.position < solution.position) : input.sections;
+  const lastR = namedAnchor(anchorSections, "LAST_R") ?? plannedRBlock(result.operations);
   if (!lastR) { result.issues.push(`${ruleId} has no LAST_R anchor.`); return; }
 
   const causedFourA = breaks.some((candidate) => candidate.rule_id === "4A" && candidate.root_or_caused_by.startsWith("Caused by 3A"));

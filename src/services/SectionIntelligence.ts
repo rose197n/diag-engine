@@ -276,13 +276,16 @@ function detectMaterialLines(section: TaggedSection, sectionId: string, position
       source_section_id: sectionId, position, line_index: lineIndex });
   };
   const addOtherMaterial = (text: string) => {
-    for (const line of splitLines(text)) {
+    const lines = (text.match(/(?:[^\n.!?;]|(?<=\d)\.(?=\d))+[.!?;]?/g) ?? []).map((line) => line.trim()).filter(Boolean);
+    for (const line of lines) {
       const type = materialType(section, line);
       if (type !== null) add(type, line);
     }
   };
   const heading = section.heading ? `${section.heading}\n` : "";
-  for (const match of section.content.matchAll(/[^.!?;]+[.!?;]?/g)) {
+  // A period between digits belongs to the numeric token in both material
+  // passes. Keep source spans intact so match.index and Cost slicing stay valid.
+  for (const match of section.content.matchAll(/(?:[^.!?;]|(?<=\d)\.(?=\d))+[.!?;]?/g)) {
     const statement = match[0];
     const sourcePrefix = heading + section.content.slice(0, match.index);
     let cursor = 0;

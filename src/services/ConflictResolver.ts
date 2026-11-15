@@ -204,7 +204,7 @@ function orderRootAndStageOperations(
     }
     return [rootIndex, dependent, operationStageRank(operation, input), originalIndex.get(operation.operation_id) ?? 0];
   };
-  return [...operations].sort((a, b) => {
+  const ranked = [...operations].sort((a, b) => {
     const left = rank(a);
     const right = rank(b);
     for (let index = 0; index < left.length; index++) {
@@ -212,6 +212,26 @@ function orderRootAndStageOperations(
     }
     return 0;
   });
+
+  const creators = new Map<string, SequenceOperation>();
+  for (const operation of ranked) {
+    if ("block" in operation) creators.set(operation.block.id, operation);
+  }
+  const ordered: SequenceOperation[] = [];
+  const emitted = new Set<SequenceOperation>();
+  const emit = (operation: SequenceOperation): void => {
+    if (emitted.has(operation)) return;
+    emitted.add(operation);
+    const anchor = "anchor" in operation ? operation.anchor
+      : operation.op === "DEFER" ? operation.submit_anchor : undefined;
+    const creator = anchor ? creators.get(anchor.section_id) : undefined;
+    // Cycles are checked before ordering. A generated anchor's creator must
+    // precede its consumer, even when its break/stage rank would put it later.
+    if (creator) emit(creator);
+    ordered.push(operation);
+  };
+  for (const operation of ranked) emit(operation);
+  return ordered;
 }
 
 export function resolveSequenceOperationConflicts(

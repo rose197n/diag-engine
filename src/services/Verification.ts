@@ -135,7 +135,11 @@ function buildFinalRuleCheckPage(input: VerificationInput): {
       content = node.quote ?? [...elementQuotes, ...materialQuotes].join(" ");
     }
 
-    const stage = node.stage_tags[0]
+    // Supplied stages are not primary classifications. Preserve the canonical
+    // source stage for original sections whose content survives unchanged.
+    const stage = node.kind === "section" && sourceTag && content === sourceTag.content
+      ? sourceTag.stage
+      : node.stage_tags[0]
       ? STAGE_BY_CODE[node.stage_tags[0]]
       : sourceTag?.stage;
     if (!stage) return [];

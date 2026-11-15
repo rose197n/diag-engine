@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import type { CandidateBreak, CandidateBreakStatus } from "../domain/diagnosis/CandidateBreak.js";
 import type { RuleId } from "../config/rule-list.js";
 import type { StageCode } from "../config/recommended-sequence.js";
 import type { MoveOperation } from "../domain/diagnosis/SequenceOperation.js";
+import type { PageDocument } from "../domain/page/PageDocument.js";
 import type { ContainedElement, IntelligenceSection, MaterialLine, SectionIntelligenceResult, SectionElementType } from "./SectionIntelligence.js";
+import { buildSectionIntelligence } from "./SectionIntelligence.js";
+import { tagPageDocument } from "./SectionTagger.js";
+import { DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION, runRecommendedSequenceEngine } from "./RecommendedSequenceEngine.js";
 import { applySequenceOperations } from "./TransformationPrimitives.js";
 import { generateRuleOneCAfterOneA, generateSequenceOperations } from "./OperationTable.js";
 
@@ -192,6 +197,144 @@ test("3A selector overrides a reported 3B when there is no price and moves a ded
     assert.equal(move.anchor.section_id, "recognition");
   }
   assert.equal(result.operations.some((operation) => operation.op === "EXTRACT"), false);
+});
+
+function costRepairPage(contents: string[]): PageDocument {
+  const text = contents.join("\n");
+  return {
+    title: "Cost repair ordering regression",
+    text,
+    sections: contents.map((content, index) => ({ index: index + 1, content })),
+    coverage: "full",
+    wordCount: text.split(/\s+/).length,
+    errors: [],
+  };
+}
+
+test("3A repairs mixed Recognition/Cost before the solution through the full engine", () => {
+  const page = costRepairPage([
+    "You post. Nobody buys.",
+    "Our platform filters messages.",
+    "You are losing deals every month.",
+  ]);
+  const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+  const result = generateSequenceOperations(intelligence, [candidate("3A", "Cost", 2)]);
+  const extract = result.operations.find((operation) => operation.op === "EXTRACT");
+  assert.equal(extract?.op, "EXTRACT");
+  if (extract?.op !== "EXTRACT") return;
+  assert.deepEqual(extract.anchor, { name: "LAST_R", section_id: "section-1" });
+  assert.equal(extract.placement, "after");
+  assert.equal(extract.material_line_id, "section-3:cost:0");
+  const applied = applySequenceOperations(intelligence, result.operations);
+  assert.deepEqual(applied.issues, []);
+  assert.deepEqual(applied.nodes.map((node) => node.id), [
+    "section-1", extract.block.id, "section-2", "section-3",
+  ]);
+  assert.equal(applied.nodes[1].quote, "You are losing deals every month.");
+
+  const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  assert.deepEqual(output.changes.map((change) => change.id), [
+    "3A:EXTRACT:section-3:cost:0:section-1:LAST_R",
+  ]);
+  assert.ok(output.changes[0].applied);
+  assert.equal(output.changes[0].verification_status, "verified");
+  assert.deepEqual(output.verification.findings, [{ rule_id: "3A", outcome: "resolved" }]);
+  assert.equal(output.status, "ok");
+  assert.ok(!output.breaks.some((item) => item.rule_id === "3B"));
+});
+
+test("current Cost between Recognition and solution does not require a 3A repair", () => {
+  for (const recognition of [
+    ["You post. Nobody buys."],
+    ["You post. Nobody buys.", "You keep posting but nobody buys."],
+  ]) {
+    const page = costRepairPage([
+      ...recognition,
+      "Another month costs 12 hours.",
+      "Our platform filters messages.",
+    ]);
+    const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+    assert.ok(!output.breaks.some((item) => item.rule_id === "3A"));
+    assert.ok(!output.changes.some((change) => change.rule_ids.includes("3A")));
+    assert.ok(!output.verification.violations_remaining.includes("3A"));
+  }
+});
+
+test("3A uses the latest R/P before the solution, excluding solution and later R tags", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("pain", 3, ["P"], ["outcome"]),
+    section("solution", 4, ["R", "M"], ["mechanism"]),
+    section("later-recognition", 5, ["R"], ["outcome"]),
+    section("cost", 6, ["R", "C"], ["outcome"]),
+  ], [{ ...costLine, id: "cost:cost:0", source_section_id: "cost", position: 6 }]);
+  const result = generateSequenceOperations(page, [candidate("3A", "Cost", 4)]);
+  const extract = result.operations.find((operation) => operation.op === "EXTRACT");
+  assert.equal(extract?.op, "EXTRACT");
+  if (extract?.op !== "EXTRACT") return;
+  assert.deepEqual(extract.anchor, { name: "LAST_R", section_id: "pain" });
+  const applied = applySequenceOperations(page, result.operations);
+  assert.deepEqual(applied.issues, []);
+  assert.deepEqual(applied.nodes.map((node) => node.id), [
+    "hero", "recognition", "pain", extract.block.id, "solution", "later-recognition", "cost",
+  ]);
+});
+
+test("3A uses its detected solution boundary when earlier Recognition merely mentions a product", () => {
+  const page = costRepairPage([
+    "You post. Nobody buys.",
+    "You keep using a platform that leaves you stuck.",
+    "Our platform filters messages.",
+    "You are losing deals every month.",
+  ]);
+  const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+  assert.equal(intelligence.page_facts.first_solution, "section-2");
+  assert.ok(intelligence.sections[1].stage_tags.includes("R"));
+  const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  const extract = output.changes.find((change) => change.op === "EXTRACT" && change.rule_ids.includes("3A"));
+  assert.equal(extract?.id, "3A:EXTRACT:section-4:cost:0:section-2:LAST_R");
+  assert.equal(extract?.verification_status, "verified");
+  assert.ok(output.verification.findings.some((finding) => finding.rule_id === "3A" && finding.outcome === "resolved"));
+});
+
+test("3A retains dedicated Cost MOVE semantics with Recognition after the solution", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("solution", 3, ["M"], ["mechanism"]),
+    section("later-recognition", 4, ["R"], ["outcome"]),
+    section("cost", 5, ["C"], ["outcome"]),
+  ], [{ ...costLine, id: "cost:cost:0", source_section_id: "cost", position: 5 }]);
+  const result = generateSequenceOperations(page, [candidate("3A", "Cost", 3)]);
+  assert.equal(result.operations.length, 1);
+  const move = result.operations[0];
+  assert.equal(move.op, "MOVE");
+  if (move.op !== "MOVE") return;
+  assert.equal(move.section_id, "cost");
+  assert.deepEqual(move.anchor, { name: "LAST_R", section_id: "recognition" });
+  const applied = applySequenceOperations(page, result.operations);
+  assert.deepEqual(applied.issues, []);
+  assert.deepEqual(applied.nodes.map((node) => node.id), [
+    "hero", "recognition", "cost", "solution", "later-recognition",
+  ]);
+});
+
+test("3A keeps missing Cost INSERT/COLLECT before the solution instead of after later Recognition", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("recognition", 2, ["R"], ["outcome"]),
+    section("solution", 3, ["M"], ["mechanism"]),
+    section("later-recognition", 4, ["R"], ["outcome"]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("3A", "Cost", 3)]);
+  const insert = result.operations.find((operation) => operation.op === "INSERT");
+  assert.equal(insert?.op, "INSERT");
+  if (insert?.op !== "INSERT") return;
+  assert.deepEqual(insert.anchor, { name: "LAST_R", section_id: "recognition" });
+  assert.equal(insert.status, "needs_input");
+  assert.deepEqual(insert.block.source, { kind: "needs_input" });
+  assert.ok(result.collect.some((item) => item.item_key === "cost_line"));
 });
 
 test("4A inserts a Q block immediately after the C block and collects consequence material", () => {
@@ -482,6 +625,117 @@ test("8A moves a non-hero commit button after ASK_GATE and includes Q when it ex
     assert.equal(move.anchor.section_id, "consequence");
     assert.deepEqual(move.required_stages, ["C", "Q"]);
   }
+});
+
+test("the exact 12-section replay does not lend an infeasible Cost block to 8A", () => {
+  const page: PageDocument = JSON.parse(readFileSync(new URL("./fixtures/xyzastrategies-apply-supplied-12.json", import.meta.url), "utf8"));
+  const intelligence = buildSectionIntelligence(page, tagPageDocument(page));
+  assert.ok(intelligence.sections.filter((section) => section.position < 8)
+    .every((section) => !section.stage_tags.includes("R") && !section.stage_tags.includes("P")));
+  const result = generateSequenceOperations(intelligence, [candidate("3A", "Cost", 8), candidate("8A", "Ask", 1)]);
+  assert.ok(result.issues.includes("3A has no LAST_R anchor."));
+  assert.ok(result.issues.includes("8A has no ASK_GATE anchor."));
+  assert.ok(!result.operations.some((operation) => "block" in operation && operation.block.id === "block:3A:cost"));
+  assert.ok(!result.operations.some((operation) => operation.rule_ids.includes("8A")));
+
+  const output = runRecommendedSequenceEngine(page, DEFAULT_RECOMMENDED_SEQUENCE_ENGINE_CONFIGURATION);
+  assert.equal(output.breaks.filter((item) => item.rule_id === "3A").length, 1);
+  assert.ok(!output.changes.some((change) => change.rule_ids.includes("8A")));
+  assert.ok(!output.review_reasons.some((reason) => reason.includes("Anchor block:3A:cost was not found")));
+});
+
+test("8A can use an existing C_BLOCK even without a feasible new Cost creator", () => {
+  const page = intel([
+    section("hero", 1, [], ["hero"]),
+    section("ask", 2, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+    section("cost", 3, ["C"], ["outcome"]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("8A", "Ask", 2)]);
+  const move = result.operations.find((operation) => operation.op === "MOVE");
+  assert.equal(move?.op, "MOVE");
+  if (move?.op !== "MOVE") return;
+  assert.deepEqual(move.anchor, { name: "ASK_GATE", section_id: "cost" });
+  assert.deepEqual(result.issues, []);
+  assert.ok(!result.operations.some((operation) => "block" in operation));
+  assert.deepEqual(applySequenceOperations(page, result.operations).issues, []);
+});
+
+test("8A retains a valid forward reference to the later emitted Cost INSERT", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("ask", 2, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+    section("solution", 3, ["M"], ["mechanism"]),
+  ]);
+  const original = structuredClone(page);
+  const result = generateSequenceOperations(page, [candidate("8A", "Ask", 2), candidate("3A", "Cost", 3)]);
+  const creatorIndex = result.operations.findIndex((operation) => operation.op === "INSERT" && operation.rule_ids.includes("3A"));
+  const consumerIndex = result.operations.findIndex((operation) => operation.op === "MOVE" && operation.rule_ids.includes("8A"));
+  assert.ok(creatorIndex >= 0 && creatorIndex < consumerIndex);
+  const creator = result.operations[creatorIndex];
+  const consumer = result.operations[consumerIndex];
+  assert.equal(creator.op, "INSERT");
+  assert.equal(consumer.op, "MOVE");
+  if (creator.op !== "INSERT" || consumer.op !== "MOVE") return;
+  assert.equal(consumer.anchor.section_id, creator.block.id);
+  assert.equal(creator.block.id, "block:3A:cost");
+  assert.equal(result.operations.filter((operation) => operation.op === "INSERT").length, 1);
+  assert.equal(result.collect.filter((operation) => operation.item_key === "cost_line").length, 1);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(page, original);
+  assert.deepEqual(applySequenceOperations(page, result.operations).issues, []);
+});
+
+test("8A retains its missing-ASK_GATE behavior when no Cost creator is requested", () => {
+  const page = intel([
+    section("hero", 1, [], ["hero"]),
+    section("ask", 2, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+  ]);
+  const result = generateSequenceOperations(page, [candidate("8A", "Ask", 2)]);
+  assert.deepEqual(result.operations, []);
+  assert.deepEqual(result.issues, ["8A has no ASK_GATE anchor."]);
+});
+
+test("independent planned C and Q blocks remain usable without leaking preview operations", () => {
+  const page = intel([
+    section("hero", 1, ["R"], ["hero"]),
+    section("ask", 2, ["A"], ["commit_button"], [element("ask:button", "commit_button")]),
+    section("solution", 3, ["M"], ["mechanism"]),
+  ]);
+  const result = generateSequenceOperations(page, [
+    candidate("4A", "Consequence", 3), candidate("8A", "Ask", 2), candidate("3A", "Cost", 3),
+  ]);
+  const costIndex = result.operations.findIndex((operation) => operation.op === "INSERT" && operation.block.id === "block:3A:cost");
+  const consequenceIndex = result.operations.findIndex((operation) => operation.op === "INSERT" && operation.block.id === "block:4A:consequence");
+  const consumerIndex = result.operations.findIndex((operation) => operation.op === "MOVE" && operation.rule_ids.includes("8A"));
+  assert.ok(costIndex >= 0 && costIndex < consequenceIndex && consequenceIndex < consumerIndex);
+  const consumer = result.operations[consumerIndex];
+  assert.equal(consumer.op, "MOVE");
+  if (consumer.op !== "MOVE") return;
+  assert.equal(consumer.anchor.section_id, "block:4A:consequence");
+  assert.equal(result.operations.filter((operation) => operation.op === "INSERT").length, 2);
+  assert.equal(result.collect.filter((operation) => operation.item_key === "cost_line").length, 1);
+  assert.equal(result.collect.filter((operation) => operation.item_key === "consequence_material").length, 1);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(applySequenceOperations(page, result.operations).issues, []);
+});
+
+test("a selected 3B EXTRACT creator can also supply a prospective C_BLOCK", () => {
+  const page = pricedPageWithLateCost();
+  const result = generateSequenceOperations(page, [candidate("8A", "Ask", 7), candidate("3B", "Cost", 6)]);
+  const creatorIndex = result.operations.findIndex((operation) => operation.op === "EXTRACT" && operation.rule_ids.includes("3B"));
+  const consumerIndex = result.operations.findIndex((operation) => operation.op === "MOVE" && operation.rule_ids.includes("8A"));
+  assert.ok(creatorIndex >= 0 && creatorIndex < consumerIndex);
+  const creator = result.operations[creatorIndex];
+  const consumer = result.operations[consumerIndex];
+  assert.equal(creator.op, "EXTRACT");
+  assert.equal(consumer.op, "MOVE");
+  if (creator.op !== "EXTRACT" || consumer.op !== "MOVE") return;
+  assert.equal(consumer.anchor.section_id, creator.block.id);
+  assert.equal(creator.block.id, `block:3B:cost:${costLine.id}`);
+  assert.equal(creator.material_line_id, costLine.id);
+  assert.equal(result.operations.filter((operation) => operation.op === "EXTRACT").length, 1);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(applySequenceOperations(page, result.operations).issues, []);
 });
 
 test("8C attaches next-step information after the primary button and collects missing details", () => {

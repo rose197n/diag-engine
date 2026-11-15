@@ -45,7 +45,7 @@ const STAGE_PATTERNS: Record<DecisionStage, Array<{ pattern: RegExp; weight: num
   ],
   Mechanism: [
     { pattern: /how\s+it\s+works|method|system|framework|process|steps?|three-step|four-step|playbook|workflow|sequence/i, weight: 5 },
-    { pattern: /first|next|then|finally|step\s+1|step\s+2|phase\s+1|phase\s+2/i, weight: 3 },
+    { pattern: /\b(?:first|next|then|finally|step\s+1|step\s+2|phase\s+1|phase\s+2)\b/i, weight: 3 },
     { pattern: /works\s+by|built\s+around|we\s+map|we\s+show|inside\s+the\s+system/i, weight: 3 },
     { pattern: /result\s+through|solve\s+with|fix\s+with|guide\s+through/i, weight: 2 },
   ],
