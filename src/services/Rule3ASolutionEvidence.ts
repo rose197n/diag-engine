@@ -36,6 +36,8 @@ interface ClauseScope {
   antecedent?: NominalSpan;
   inheritedSubject: boolean;
   mechanismContext?: MechanismContext;
+  relativeMarker?: Token;
+  relativeObjectGap?: boolean;
 }
 
 interface MechanismContext {
@@ -761,6 +763,7 @@ function buildScope(source: Token[], kind: ClauseScope["kind"], depth = 0,
       const parentHead = relativeAntecedent(scope, source.slice(index + 1));
       const inherited = !hasClass(token, /^(?:WP\$|WRB)$/);
       const child = buildScope(source.slice(index + 1), "relative", depth + 1, parentHead, inherited, true, [...parents, scope]);
+      child.scope.relativeMarker = token;
       scope.children.push(child.scope);
       index += child.consumed;
       continue;
@@ -794,6 +797,7 @@ function buildScope(source: Token[], kind: ClauseScope["kind"], depth = 0,
       const parentHead = relativeAntecedent(scope, source.slice(index + 1));
       const child = buildScope(source.slice(index + 1), "relative", depth + 1, parentHead, true, true, [...parents, scope]);
       if (identifyClause(child.scope)) {
+        child.scope.relativeMarker = token;
         scope.children.push(child.scope);
         index += child.consumed;
         continue;
@@ -1065,8 +1069,62 @@ function ownerGrounding(owner: NominalSpan): Grounding {
   return "unresolved";
 }
 
-function productGrounding(product: NominalSpan, methodOwner?: NominalSpan): Grounding {
-  if (foreignReference(product)) return "external";
+/** Only parsed ownership relations participate here. A builder/author in a
+ * different reduced relative (for example "designed by") is not an owner. */
+function hasExplicitExternalOwnership(nominal: NominalSpan): boolean {
+  const owners = [...nominal.possessors, ...nominal.modifiers.filter((modifier) =>
+    (modifier.kind === "prepositional" && modifier.marker.word === "of") ||
+    (modifier.kind === "reduced-relative" && /^(?:own(?:s|ed|ing)?|possess(?:es|ed|ing)?)$/i.test(modifier.marker.word)),
+  ).map((modifier) => modifier.span)];
+  return owners.some(explicitOwnerIsExternal);
+}
+
+function explicitOwnerIsExternal(owner: NominalSpan): boolean {
+  if (hasExplicitExternalOwnership(owner)) return true;
+  const grounding = ownerGrounding(owner);
+  if (grounding === "external") return true;
+  const prefix = owner.tokens.slice(0, owner.tokens.indexOf(owner.head));
+  const role = [...prefix.map((token) => token.word), identityHead(owner)].join(" ");
+  if (/\b(?:third|3rd)\s*(?:-\s*)?part(?:y|ies)\b/i.test(role)) return true;
+  // "Our other company" retains its established page ownership. In an
+  // unresolved owner NP, an explicit distinct/external entity does not.
+  if (grounding === "page") return false;
+  const senses = lexicalSenses(owner.head);
+  const entity = ORGANIZATION_ROLE.test(identityHead(owner)) || COMPANY_PERSON_ROLE.test(identityHead(owner)) ||
+    senses.has("noun.person") || senses.has("noun.group");
+  return entity && prefix.some((token) => /^(?:another|other|different|external)$/i.test(token.word));
+}
+
+function attachedRelatives(product: NominalSpan, scope: ClauseScope): ClauseScope[] {
+  return scope.children.flatMap((child) => [
+    ...(child.kind === "relative" && child.antecedent?.head === product.head ? [child] : []),
+    ...attachedRelatives(product, child),
+  ]);
+}
+
+function hasExternalRelativeOwner(product: NominalSpan, scope: ClauseScope): boolean {
+  return attachedRelatives(product, scope).some((relative) => {
+    const clause = identifyClause(relative);
+    if (!clause) return false;
+    return clause.predicates.some((predicate) => {
+      if (/^(?:own(?:s|ed|ing)?|possess(?:es|ed|ing)?)$/i.test(predicate.verb.word)) {
+        if (predicate.voice === "passive" && predicate.subject?.head === product.head && predicate.passiveAgent) {
+          return explicitOwnerIsExternal(predicate.passiveAgent);
+        }
+        // An explicit relative subject owns the antecedent in an object gap,
+        // rather than owning some other object mentioned inside the relative.
+        if (predicate.voice === "active" && relative.inheritedSubject && !predicate.object &&
+            predicate.subject && predicate.subject.head !== product.head) return explicitOwnerIsExternal(predicate.subject);
+      }
+      return relative.relativeMarker?.word === "whose" && /^(?:owners?|proprietors?|possessors?)$/i.test(clause.subject.head.word) &&
+        predicate.copular && predicate.object !== undefined && explicitOwnerIsExternal(predicate.object);
+    });
+  });
+}
+
+function productGrounding(product: NominalSpan, methodOwner?: NominalSpan, scope?: ClauseScope): Grounding {
+  if (foreignReference(product) || hasExplicitExternalOwnership(product) ||
+      (scope && hasExternalRelativeOwner(product, scope))) return "external";
   if (product.possessors.length) return ownerGrounding(product.possessors.at(-1)!);
   const speech = product.head.speech;
   const prefix = product.tokens.slice(0, product.tokens.indexOf(product.head));
@@ -1099,6 +1157,7 @@ function headingMechanismContext(text: string): MechanismContext | undefined {
   if (tokens.some((token) => token.speech || /^[.!?;:\n]$/.test(token.word))) return undefined;
   const referent = nominalSpan(tokens);
   if (!referent || AUTHORITY_HEAD.test(referent.head.word)) return undefined;
+  if (hasExplicitExternalOwnership(referent)) return undefined;
   const senses = lexicalSenses(referent.head);
   if (!PRODUCT.test(referent.head.word) && !OFFER.test(referent.head.word) &&
       !senses.has("noun.artifact") && !senses.has("noun.process")) return undefined;
@@ -1121,13 +1180,37 @@ function headingMechanismContext(text: string): MechanismContext | undefined {
 
 /** Bind only a description's own clauses/coordinated clauses. Relative and
  * reporting children retain their subjects and cannot borrow a product actor. */
+function omittedBuilderScope(tokens: Token[], context: MechanismContext): ClauseScope | undefined {
+  for (let start = 1; start < tokens.length - 2; start += 1) {
+    if (isRelative(tokens[start]) || tokens[start].word === "that") continue;
+    const antecedent = nominalSpan(tokens.slice(0, start));
+    if (!antecedent || antecedent.modifiers.length || (!PRODUCT.test(antecedent.head.word) &&
+        !OFFER.test(antecedent.head.word) && antecedent.head.word !== context.referent.head.word)) continue;
+    for (let finish = start + 2; finish < tokens.length; finish += 1) {
+      const relative = buildScope(tokens.slice(start, finish), "relative", 1, antecedent).scope;
+      const builder = identifyClause(relative);
+      if (!builder || !builder.predicates.length || !builder.predicates.every((predicate) =>
+        predicateFrame(predicate.verb)?.role === "construction" && predicate.voice === "active" &&
+        predicate.form === "finite" && !predicate.object && !predicate.governed)) continue;
+      const parent = buildScope([...tokens.slice(0, start), ...tokens.slice(finish)], "main").scope;
+      const main = identifyClause(parent);
+      if (!main || main.subject.head !== antecedent.head || !main.predicates.some((predicate) =>
+          predicate.verb === tokens[finish] && isCompletePredicate(predicate))) continue;
+      relative.relativeObjectGap = true;
+      parent.children.unshift(relative);
+      return parent;
+    }
+  }
+  return undefined;
+}
+
 function mechanismDescriptionScope(tokens: Token[], context: MechanismContext): ClauseScope {
   const material = tokens[0]?.word === "how" ? tokens.slice(1) : tokens;
   const boundary = material.findIndex((token, index) => index > 0 && token.word === "how" &&
     (COORDINATOR.test(material[index - 1].word) || material[index - 1].word === ","));
   const left = boundary < 0 ? material : material.slice(0, boundary).filter((token, index, all) =>
     index !== all.length - 1 || !COORDINATOR.test(token.word));
-  const scope = buildScope(left, "main").scope;
+  const scope = omittedBuilderScope(left, context) ?? buildScope(left, "main").scope;
   const bind = (clause: ClauseScope) => {
     clause.mechanismContext = context;
     for (const child of clause.children) if (child.kind === "main") bind(child);
@@ -1164,7 +1247,21 @@ function mechanismController(candidate: ScopedCandidate): ControlledCandidate | 
   // "of" complements and coordinated subjects. External ownership is final;
   // already page-grounded subjects retain their own ordinary evidence path.
   const subjects = [subject, ...subject.conjuncts.flatMap((conjunct) => argumentMembers(conjunct.span))];
-  if (subjects.some((span) => productGrounding(span) !== "unresolved")) return undefined;
+  if (subjects.some((span) => productGrounding(span, undefined, candidate.scope) !== "unresolved")) return undefined;
+  // A non-author builder does not establish that an unowned product is the
+  // page's offer. Explicit page ownership remains independent of its builder.
+  if (subjects.some((span) => ownerGrounding(span) !== "page" && (
+    span.modifiers.some((modifier) => modifier.kind === "reduced-relative" &&
+      predicateFrame(modifier.marker)?.role === "construction" && actorGrounding(modifier.span) !== "page") ||
+    attachedRelatives(span, candidate.scope).some((relative) => {
+      const clause = identifyClause(relative);
+      return clause?.predicates.some((predicate) => predicateFrame(predicate.verb)?.role === "construction" &&
+        ((predicate.voice === "passive" && predicate.subject?.head === span.head && predicate.passiveAgent &&
+          actorGrounding(predicate.passiveAgent) !== "page") ||
+         (predicate.voice === "active" && (relative.inheritedSubject || relative.relativeObjectGap) && !predicate.object &&
+          predicate.subject?.head !== span.head && actorGrounding(clause.subject) !== "page")));
+    })
+  ))) return undefined;
   const reference = subject.head.word === "it" || subject.head.word === context.referent.head.word;
   if (!reference && !functionComponent(subject)) return undefined;
   if (reference && (subject.possessors.length || foreignReference(subject) ||
@@ -1256,14 +1353,14 @@ function groundReferent(candidate: RoleCandidate): GroundedCandidate | undefined
   // Only subject heads/conjuncts can be product actors; a product inside a
   // client's PP modifier or possessor does not control the predicate.
   const actors = [candidate.actor, ...candidate.actor.conjuncts.flatMap((conjunct) => argumentMembers(conjunct.span))];
-  const productActor = actors.find((actor) => (PRODUCT.test(actor.head.word) || OFFER.test(actor.head.word)) && productGrounding(actor) === "page");
+  const productActor = actors.find((actor) => (PRODUCT.test(actor.head.word) || OFFER.test(actor.head.word)) && productGrounding(actor, undefined, candidate.scope) === "page");
   if (productActor) return { ...candidate, referent: productActor, ownership: "page" };
   const author = actorGrounding(candidate.actor) === "page";
   if (!author && candidate.origin !== "imperative") return undefined;
   const frame = predicateFrame(candidate.lexicalPredicate.verb);
   const methodOwner = author && (candidate.role === "method" || frame?.provision) ? candidate.actor : undefined;
   for (const reference of candidate.arguments.flatMap(productReferences)) {
-    const grounding = productGrounding(reference, methodOwner);
+    const grounding = productGrounding(reference, methodOwner, candidate.scope);
     if (grounding === "page") return { ...candidate, referent: reference, ownership: "page" };
   }
   return undefined;
@@ -1286,14 +1383,38 @@ function qualify3AEvidence(candidate: ScopedCandidate): Qualifying3AEvidence | u
   return { ...grounded, qualification: "solution-introduction" };
 }
 
+/** Structured text can retain headings as complete lines inside one section.
+ * Only a grounded nominal heading (not a finite clause or quoted material)
+ * lends context to the next nonempty line. Context never crosses a section or
+ * skips an intervening description, and supplies no accepted evidence itself. */
+function inlineMechanismContexts(tokens: Token[]): ReadonlyMap<Token, MechanismContext> {
+  const lines: Token[][] = [[]];
+  for (const token of tokens) {
+    if (token.word === "\n") lines.push([]);
+    else lines.at(-1)!.push(token);
+  }
+  const contexts = new Map<Token, MechanismContext>();
+  for (const [index, line] of lines.entries()) {
+    if (!line.length || line.some((token) => token.speech)) continue;
+    const context = headingMechanismContext(line.map((token) => token.text).join(" "));
+    if (!context || identifyClause(buildScope(line, "main").scope)) continue;
+    let following = index + 1;
+    while (following < lines.length && !lines[following].length) following += 1;
+    for (const token of lines[following] ?? []) contexts.set(token, context);
+  }
+  return contexts;
+}
+
 function solutionEvidence(text: string, mechanismContext?: MechanismContext): Qualifying3AEvidence[] {
   const tokens = tokensFor(text);
   bindQuotedSpeakers(tokens);
+  const inlineContexts = inlineMechanismContexts(tokens);
   const evidence: Qualifying3AEvidence[] = [];
   let sentence: Token[] = [];
   const collect = () => {
     if (!sentence.length) return;
-    const scope = mechanismContext ? mechanismDescriptionScope(sentence, mechanismContext) : buildScope(sentence, "main").scope;
+    const context = inlineContexts.get(sentence[0]) ?? mechanismContext;
+    const scope = context ? mechanismDescriptionScope(sentence, context) : buildScope(sentence, "main").scope;
     for (const candidate of scopedCandidates(scope)) {
       const qualified = qualify3AEvidence(candidate);
       if (qualified) evidence.push(qualified);

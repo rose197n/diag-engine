@@ -37,6 +37,21 @@ const functions: Array<[string, string]> = [
   [offeredHeading, "How our platform filters messages."],
   [offeredHeading, "How the engine filters messages."],
   [offeredHeading, "How records get processed."],
+  [offeredHeading, "How the engine owned by our company filters messages."],
+  [offeredHeading, "How our engine designed by a client filters messages."],
+  [offeredHeading, "How our platform designed by another company filters messages."],
+  [offeredHeading, "How the platform of our other company filters messages."],
+  [offeredHeading, "How the engine we built filters messages."],
+  [offeredHeading, "How the platform our team designed filters messages."],
+  [offeredHeading, "How the system our company created filters messages."],
+  [offeredHeading, "How the engine we have built filters messages."],
+  [offeredHeading, "How the systems we built filter messages."],
+  [offeredHeading, "How the engine that we built filters messages."],
+  [offeredHeading, "How the engine that is owned by our company filters messages."],
+  [offeredHeading, "How the engine whose owner is our company filters messages."],
+  [offeredHeading, "How the engine that clients use filters messages."],
+  [offeredHeading, "How our engine a client built filters messages."],
+  [offeredHeading, "How the engine whose users own another company filters messages."],
 ];
 
 for (const [heading, description] of functions) {
@@ -96,6 +111,63 @@ const exclusions: Array<[string, string]> = [
   ["Testimonials", "How every lead gets tracked."],
 ];
 
+const explicitExternalDescriptions = [
+  "How the engine of another company filters messages.",
+  "How the engine owned by a client filters messages.",
+  "How the engine of a third party filters messages.",
+  "How the platform of another firm filters messages.",
+  "How the system of a different organization filters messages.",
+  "How the engine of an external business filters messages.",
+  "How the platform owned by a customer filters messages.",
+  "How the engine possessed by a competitor filters messages.",
+  "How the engine owned by another company filters messages.",
+  "How the platform owned by a third party filters messages.",
+  "How the system of a third-party organization filters messages.",
+  "How another company's engine filters messages.",
+  "How a third party's platform filters messages.",
+  "How our engine owned by a client filters messages.",
+  "How the engine that is owned by a client filters messages.",
+  "How the platform which is owned by a competitor filters messages.",
+  "How the system that gets owned by a customer filters messages.",
+  "How the engine which is possessed by a third party filters messages.",
+  "How the engine whose owner is a client filters messages.",
+  "How the platform whose owners are competitors filters messages.",
+  "How the engine whose owner is a third party filters messages.",
+  "How the engine that a client owns filters messages.",
+  "How the platform which a customer owns filters messages.",
+  "How the engine a client built filters messages.",
+  "How the platform a customer designed filters messages.",
+  "How the system a competitor created filters messages.",
+  "How the engine that a client built filters messages.",
+  "How the engine that another company built filters messages.",
+];
+
+for (const description of explicitExternalDescriptions) {
+  test(`3A explicit ownership blocks heading context: ${description}`, () => {
+    const extracted = block(offeredHeading, description);
+    assert.equal(extracted.evidence.size, 0);
+    assert.deepEqual(extracted.breaks, []);
+    assert.equal(rule3ASolutionSectionIndexes([
+      { content: "You post. Nobody buys." },
+      { content: `${offeredHeading}\n${description}` },
+    ]).size, 0, "Inline context obeys the same ownership precedence without section tags");
+    assert.equal(rule3ASolutionSectionIndexes([
+      { content: "You post. Nobody buys." },
+      { content: suppliedSectionEight.replace(realDescription, description) },
+    ]).size, 0, "Other material in the complete Section 8 block cannot promote external ownership");
+  });
+}
+
+for (const heading of [
+  "Our engine owned by a client",
+  "Our platform owned by another company",
+  "A third party's platform",
+]) {
+  test(`3A an explicitly external heading cannot lend page context: ${heading}`, () => {
+    assert.equal(block(heading, "How messages get filtered.").evidence.size, 0);
+  });
+}
+
 for (const [heading, description] of exclusions) {
   test(`3A context cannot supply missing evidence: ${heading} / ${description}`, () => {
     const result = block(heading, description);
@@ -139,3 +211,65 @@ test("3A contextual qualification leaves the existing proof-duration Cost behavi
   assert.ok(result.evidence.has(3));
   assert.deepEqual(result.breaks, [], "This separate Cost-classification issue is intentionally not corrected here");
 });
+
+function inlineBlock(content: string, before?: string) {
+  const contents = ["You post. Nobody buys.", ...(before ? [before] : []), content];
+  const page = {
+    title: "Inline mechanism context", text: contents.join("\n"), coverage: "full" as const,
+    errors: [], wordCount: contents.join(" ").split(/\s+/).length,
+    sections: contents.map((content, index) => ({ index: index + 1, content })),
+  };
+  const tagged = tagPageDocument(page);
+  return { evidence: rule3ASolutionSectionIndexes(tagged), breaks: findDecisionBreakCandidates(page, tagged, ["3A"]) };
+}
+
+const suppliedSectionEight = `THE CALL
+A working session, not a pitch.
+Your account, audited
+I look at your profile and your last 30 posts before we speak, and show you where the views stop turning into anything.
+
+The engine, for your offer
+How YouTube, Instagram, stories and DMs would run for what you sell, and how every lead gets tracked back to the content that brought it.
+
+A plan you keep
+You leave with the first 90 days mapped out, whether or not we work together.
+
+Working together is a four to five figure investment for 90 days. I give you the exact number on the call.
+Apply for a call`;
+
+for (const content of [
+  suppliedSectionEight,
+  `${offeredHeading}\n${realDescription}`,
+  `${offeredHeading}\n\n${realDescription}`,
+  `Our platform\r\nHow records get processed.`,
+  `The workflow, for your team\nHow records get processed and messages get filtered.`,
+]) {
+  test(`3A establishes inline non-hero heading context: ${content.split(/\r?\n/)[0]}`, () => {
+    const result = inlineBlock(content);
+    assert.deepEqual([...result.evidence], [1]);
+    assert.equal(result.breaks[0]?.rule_id, "3A");
+    assert.equal(result.breaks[0]?.quote, content);
+    const afterCost = inlineBlock(content, "Another month costs 12 hours.");
+    assert.deepEqual([...afterCost.evidence], [2]);
+    assert.deepEqual(afterCost.breaks, []);
+  });
+}
+
+for (const content of [
+  `${offeredHeading}\nHow the engine of a client filters messages.`,
+  `${offeredHeading}\nHow the platform of a competitor filters messages.`,
+  `${offeredHeading}\nHow a client's engine filters messages.`,
+  `A client's engine\n${realDescription}`,
+  `${offeredHeading}\nStep 1: enter your email address.`,
+  `${offeredHeading}\nEnter your email.\n${realDescription}`,
+  `${offeredHeading}\nA client's engine\n${realDescription}`,
+  offeredHeading,
+  `The engine\n${realDescription}`,
+  `A client says, "\n${offeredHeading}\n${realDescription}\n"`,
+]) {
+  test(`3A inline context cannot override missing or external evidence: ${content.replace(/\n/g, " / ")}`, () => {
+    const result = inlineBlock(content);
+    assert.equal(result.evidence.size, 0);
+    assert.deepEqual(result.breaks, []);
+  });
+}
